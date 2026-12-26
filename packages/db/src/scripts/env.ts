@@ -5,6 +5,20 @@ import { fileURLToPath } from "node:url";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
+function expandEnvValue(raw: string, parsed: Record<string, string>): string {
+  // Match dotenv-expand / Next.js semantics: honor \$ escapes and expand $NAME / ${NAME}.
+  return raw.replace(
+    /\\\$|\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g,
+    (match, braced?: string, bare?: string) => {
+      if (match === "\\$") {
+        return "$";
+      }
+      const name = braced ?? bare ?? "";
+      return process.env[name] ?? parsed[name] ?? "";
+    },
+  );
+}
+
 /**
  * Loads environment variables from `apps/web/.env.local` into `process.env`
  * without overriding already-set variables and without printing any values.
@@ -17,6 +31,7 @@ export function loadLocalEnv(): void {
     return;
   }
 
+  const parsed: Record<string, string> = {};
   const content = readFileSync(envPath, "utf8");
   for (const rawLine of content.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -31,14 +46,17 @@ export function loadLocalEnv(): void {
 
     const key = line.slice(0, eqIndex).trim();
     let value = line.slice(eqIndex + 1).trim();
+    const isSingleQuoted = value.startsWith("'") && value.endsWith("'") && value.length >= 2;
 
-    if (
-      (value.startsWith('"') && value.endsWith('"')) ||
-      (value.startsWith("'") && value.endsWith("'"))
-    ) {
+    if ((value.startsWith('"') && value.endsWith('"') && value.length >= 2) || isSingleQuoted) {
       value = value.slice(1, -1);
     }
 
+    if (!isSingleQuoted) {
+      value = expandEnvValue(value, parsed);
+    }
+
+    parsed[key] = value;
     if (process.env[key] === undefined) {
       process.env[key] = value;
     }

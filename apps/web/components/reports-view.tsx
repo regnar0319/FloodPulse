@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Info, X } from "lucide-react";
 import type {
   ApiErrorEnvelope,
@@ -51,8 +51,12 @@ export function ReportsView({ simulated }: { simulated: boolean }) {
   const [photoRef, setPhotoRef] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
+  const loadVersionRef = useRef(0);
+  const mutationVersionRef = useRef(0);
 
   const loadData = useCallback(async () => {
+    const reqVersion = ++loadVersionRef.current;
+    const mutationAtStart = mutationVersionRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -62,12 +66,23 @@ export function ReportsView({ simulated }: { simulated: boolean }) {
       }
       const repJson = (await repRes.json()) as ApiResponseEnvelope<CitizenReportDto[]>;
       const locJson = (await locRes.json()) as ApiResponseEnvelope<LocalitySummary[]>;
+      if (reqVersion !== loadVersionRef.current) {
+        return;
+      }
+      if (mutationVersionRef.current !== mutationAtStart) {
+        void loadData();
+        return;
+      }
       setReports(repJson.data);
       setLocalities(locJson.data);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load reports.");
+      if (reqVersion === loadVersionRef.current) {
+        setError(err instanceof Error ? err.message : "Failed to load reports.");
+      }
     } finally {
-      setLoading(false);
+      if (reqVersion === loadVersionRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -106,6 +121,7 @@ export function ReportsView({ simulated }: { simulated: boolean }) {
         return;
       }
       const json = (await res.json()) as ApiResponseEnvelope<CitizenReportDto>;
+      mutationVersionRef.current += 1;
       setReports((prev) => [json.data, ...prev]);
       setDescription("");
       setPhotoRef("");
@@ -141,6 +157,7 @@ export function ReportsView({ simulated }: { simulated: boolean }) {
         return;
       }
       const json = (await res.json()) as ApiResponseEnvelope<CitizenReportDto>;
+      mutationVersionRef.current += 1;
       setReports((prev) => prev.map((r) => (r.id === report.id ? json.data : r)));
       setFeedback({
         kind: "ok",
@@ -364,47 +381,52 @@ export function ReportsView({ simulated }: { simulated: boolean }) {
                   <tbody className="divide-y divide-[#1e2d42]/70">
                     {reports.map((report) => {
                       const isPending = report.status === "pending";
-                      const busy = verifyingId === report.id;
+                      const isVerifyingAny = verifyingId !== null;
                       return (
                         <tr key={report.id} className="transition hover:bg-[#162336]/50">
-                          <td className="py-3 pr-3 font-semibold text-[#52dfcc]">{report.code}</td>
-                          <td className="py-3 pr-3 font-medium text-[#eaf1f8]">
+                          <td className="py-3 pr-3 align-top font-semibold text-[#52dfcc]">
+                            {report.code}
+                          </td>
+                          <td className="py-3 pr-3 align-top font-medium text-[#eaf1f8]">
                             {report.localityName}
                           </td>
-                          <td className="py-3 pr-3 text-[#c6d4e5]">
-                            {capitalize(report.reportType.replaceAll("_", " "))}
+                          <td className="py-3 pr-3 align-top text-[#c6d4e5]">
+                            <div>{capitalize(report.reportType.replaceAll("_", " "))}</div>
+                            <p className="mt-1 max-w-[260px] text-[11px] leading-snug text-[#8fa1b8]">
+                              {report.description}
+                            </p>
                           </td>
-                          <td className="py-3 pr-3 whitespace-nowrap text-[#8fa1b8]">
+                          <td className="py-3 pr-3 align-top whitespace-nowrap text-[#8fa1b8]">
                             {formatIstTime(report.reportedAt)} IST
                           </td>
-                          <td className="py-3 pr-3">
+                          <td className="py-3 pr-3 align-top">
                             <span
                               className={`inline-flex rounded-md border px-2 py-0.5 text-[11px] font-medium ${reportStatusBadgeClass(report.status)}`}
                             >
                               {capitalize(report.status)}
                             </span>
                           </td>
-                          <td className="py-3 pr-3">
+                          <td className="py-3 pr-3 align-top">
                             <RiskBadge level={report.severity} compact />
                           </td>
                           {simulated ? (
-                            <td className="py-3 text-right">
+                            <td className="py-3 text-right align-top">
                               {isPending ? (
                                 <div className="inline-flex items-center gap-1.5">
                                   <button
                                     type="button"
-                                    disabled={busy}
+                                    disabled={isVerifyingAny}
                                     onClick={() => void handleVerify(report, "verified")}
-                                    className="inline-flex items-center gap-1 rounded border border-[#6fe0a5]/40 bg-[#6fe0a5]/10 px-2 py-1 text-[11px] font-medium text-[#6fe0a5] transition hover:bg-[#6fe0a5]/20 disabled:opacity-50"
+                                    className="inline-flex items-center gap-1 rounded border border-[#6fe0a5]/40 bg-[#6fe0a5]/10 px-2 py-1 text-[11px] font-medium text-[#6fe0a5] transition hover:bg-[#6fe0a5]/20 disabled:cursor-not-allowed disabled:opacity-50"
                                   >
                                     <Check className="h-3 w-3" aria-hidden="true" />
                                     Verify
                                   </button>
                                   <button
                                     type="button"
-                                    disabled={busy}
+                                    disabled={isVerifyingAny}
                                     onClick={() => void handleVerify(report, "rejected")}
-                                    className="inline-flex items-center gap-1 rounded border border-[#ff7d89]/40 bg-[#ff7d89]/10 px-2 py-1 text-[11px] font-medium text-[#ff7d89] transition hover:bg-[#ff7d89]/20 disabled:opacity-50"
+                                    className="inline-flex items-center gap-1 rounded border border-[#ff7d89]/40 bg-[#ff7d89]/10 px-2 py-1 text-[11px] font-medium text-[#ff7d89] transition hover:bg-[#ff7d89]/20 disabled:cursor-not-allowed disabled:opacity-50"
                                   >
                                     <X className="h-3 w-3" aria-hidden="true" />
                                     Reject

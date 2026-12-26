@@ -94,6 +94,11 @@ export function ResponseView() {
     router.replace(`/response?locality=${encodeURIComponent(nextId)}`, { scroll: false });
   }
 
+  const selectorOptions = localities.length > 0 ? localities : data ? [data.locality] : [];
+  const selectedOptionValue =
+    selectorOptions.find((loc) => loc.id === selectedId || loc.slug === selectedId)?.id ??
+    selectedId;
+
   const headerRight = (
     <div className="flex flex-wrap items-center gap-2">
       <label className="sr-only" htmlFor="response-locality-select">
@@ -101,11 +106,11 @@ export function ResponseView() {
       </label>
       <select
         id="response-locality-select"
-        value={data?.locality.id ?? selectedId}
+        value={selectedOptionValue}
         onChange={(e) => handleSelectLocality(e.target.value)}
         className="rounded-lg border border-[#2a3e58] bg-[#121d2d] px-3 py-1.5 text-xs font-medium text-[#eaf1f8] outline-none focus:border-[#52dfcc]/60"
       >
-        {(localities.length > 0 ? localities : data ? [data.locality] : []).map((loc) => (
+        {selectorOptions.map((loc) => (
           <option key={loc.id} value={loc.id}>
             {loc.name} ({loc.wardCode})
           </option>

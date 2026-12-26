@@ -1,5 +1,9 @@
 import { expect, test } from "@playwright/test";
 
+// Tests capture live baseline counts and derive newly generated report/alert codes
+// from the UI confirmation banner so repeated runs pass against the same database
+// without requiring a manual reset before each run.
+
 const ALL_ROUTES = [
   "/",
   "/map",
@@ -35,24 +39,39 @@ test("all 8 routes load with no console or page errors", async ({ page }) => {
 });
 
 test("submit a report, verify it, and confirm Overview counts update", async ({ page }) => {
+  await page.goto("/", { waitUntil: "networkidle" });
+  const initialReportsRes = await page.request.get("/api/overview");
+  expect(initialReportsRes.status()).toBe(200);
+  const initialOverview = (await initialReportsRes.json()) as {
+    data: { totalReports: number; pendingReports: number };
+  };
+  const initialTotal = initialOverview.data.totalReports;
+  const initialPending = initialOverview.data.pendingReports;
+
   await page.goto("/reports", { waitUntil: "networkidle" });
 
   await page.getByLabel("Description").fill("E2E test waterlogging report near Dadar plaza");
   await page.getByRole("button", { name: "Submit sample report" }).click();
 
-  await expect(page.getByText("Submitted report FS-015 as Pending.")).toBeVisible();
-  const row = page.locator("tr", { hasText: "FS-015" });
+  const submitBanner = page.getByText(/Submitted report FS-\d+ as Pending\./);
+  await expect(submitBanner).toBeVisible();
+  const submitText = await submitBanner.innerText();
+  const codeMatch = submitText.match(/FS-\d+/);
+  expect(codeMatch, `Expected report code in banner: ${submitText}`).not.toBeNull();
+  const reportCode = codeMatch![0];
+
+  const row = page.locator("tr", { hasText: reportCode });
   await expect(row).toBeVisible();
   await expect(row.getByText("Pending")).toBeVisible();
 
   await row.getByRole("button", { name: "Verify" }).click();
-  await expect(page.getByText("Report FS-015 marked as Verified.")).toBeVisible();
+  await expect(page.getByText(`Report ${reportCode} marked as Verified.`)).toBeVisible();
   await expect(row.getByText("Verified")).toBeVisible();
 
   await page.goto("/", { waitUntil: "networkidle" });
   const reportsCard = page.locator("div.fs-panel", { hasText: "Waterlogging reports" }).first();
-  await expect(reportsCard).toContainText("15");
-  await expect(reportsCard).toContainText("5 awaiting verification");
+  await expect(reportsCard).toContainText(String(initialTotal + 1));
+  await expect(reportsCard).toContainText(`${initialPending} awaiting verification`);
 });
 
 test("create a simulated alert through preview and confirm, verify on /alerts and Overview", async ({
@@ -71,14 +90,19 @@ test("create a simulated alert through preview and confirm, verify on /alerts an
   await expect(page.getByText("not persisted yet")).toBeVisible();
 
   await page.getByRole("button", { name: "Confirm & create simulated alert" }).click();
-  await expect(
-    page.getByText("Created simulated alert FS-A09. No public notification was sent."),
-  ).toBeVisible();
+  const alertBanner = page.getByText(
+    /Created simulated alert FS-A\d+\. No public notification was sent\./,
+  );
+  await expect(alertBanner).toBeVisible();
+  const alertText = await alertBanner.innerText();
+  const alertCodeMatch = alertText.match(/FS-A\d+/);
+  expect(alertCodeMatch, `Expected alert code in banner: ${alertText}`).not.toBeNull();
+  const alertCode = alertCodeMatch![0];
   await expect(page.getByText("E2E Simulated Flood Alert").first()).toBeVisible();
 
   await page.goto("/", { waitUntil: "networkidle" });
   const alertsSection = page.locator("div.fs-panel", { hasText: "Active alerts" }).first();
-  await expect(alertsSection).toContainText("FS-A09");
+  await expect(alertsSection).toContainText(alertCode);
 });
 
 test("global search opens /map, risk filters and layer toggles work", async ({ page }) => {

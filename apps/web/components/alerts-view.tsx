@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { AlertTriangle, ArrowRight, CheckCircle2, Clock, Info, Plus, X } from "lucide-react";
@@ -41,6 +41,7 @@ export function AlertsView({ simulated }: { simulated: boolean }) {
   );
   const [previewData, setPreviewData] = useState<AlertPreviewResponse | null>(null);
   const [busy, setBusy] = useState(false);
+  const composerSessionRef = useRef(0);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -89,7 +90,7 @@ export function AlertsView({ simulated }: { simulated: boolean }) {
     activeTab === "high" ? activeHigh : activeTab === "moderate" ? activeModerate : resolved;
 
   const selectedAlert =
-    alerts.find((a) => a.id === selectedCodeOrId || a.code === selectedCodeOrId) ??
+    tabItems.find((a) => a.id === selectedCodeOrId || a.code === selectedCodeOrId) ??
     tabItems[0] ??
     null;
 
@@ -120,6 +121,7 @@ export function AlertsView({ simulated }: { simulated: boolean }) {
     const loc = localities.find((l) => l.id === localityId);
     const targetWards = loc ? [loc.wardCode] : ["G/N"];
 
+    const session = composerSessionRef.current;
     setBusy(true);
     setFeedback(null);
     try {
@@ -136,22 +138,29 @@ export function AlertsView({ simulated }: { simulated: boolean }) {
           preview: true,
         }),
       });
+      if (composerSessionRef.current !== session) return;
       if (!res.ok) {
         const errJson = (await res.json()) as ApiErrorEnvelope;
+        if (composerSessionRef.current !== session) return;
         setFeedback({ kind: "err", text: errJson.error?.message ?? "Could not preview alert." });
         return;
       }
       const json = (await res.json()) as ApiResponseEnvelope<AlertPreviewResponse>;
+      if (composerSessionRef.current !== session) return;
       setPreviewData(json.data);
     } catch {
+      if (composerSessionRef.current !== session) return;
       setFeedback({ kind: "err", text: "Network error previewing alert." });
     } finally {
-      setBusy(false);
+      if (composerSessionRef.current === session) {
+        setBusy(false);
+      }
     }
   }
 
   async function handleConfirmCreate() {
     if (!simulated || !previewData || busy) return;
+    const session = composerSessionRef.current;
     setBusy(true);
     setFeedback(null);
     try {
@@ -170,12 +179,14 @@ export function AlertsView({ simulated }: { simulated: boolean }) {
       });
       if (!res.ok) {
         const errJson = (await res.json()) as ApiErrorEnvelope;
+        if (composerSessionRef.current !== session) return;
         setFeedback({ kind: "err", text: errJson.error?.message ?? "Could not create alert." });
         return;
       }
       const json = (await res.json()) as ApiResponseEnvelope<AlertCreateResponse>;
       const created = json.data.alert;
       setAlerts((prev) => [created, ...prev]);
+      if (composerSessionRef.current !== session) return;
       setActiveTab(
         created.severity === "high" || created.severity === "critical" ? "high" : "moderate",
       );
@@ -190,20 +201,32 @@ export function AlertsView({ simulated }: { simulated: boolean }) {
       });
       router.replace(`/alerts?alert=${encodeURIComponent(created.code)}`, { scroll: false });
     } catch {
+      if (composerSessionRef.current !== session) return;
       setFeedback({ kind: "err", text: "Network error creating alert." });
     } finally {
-      setBusy(false);
+      if (composerSessionRef.current === session) {
+        setBusy(false);
+      }
     }
+  }
+
+  function closeComposer() {
+    composerSessionRef.current += 1;
+    setBusy(false);
+    setComposerOpen(false);
+    setPreviewData(null);
   }
 
   const headerRight = simulated ? (
     <button
       type="button"
+      disabled={busy}
       onClick={() => {
+        composerSessionRef.current += 1;
         setPreviewData(null);
         setComposerOpen((open) => !open);
       }}
-      className="inline-flex items-center gap-1.5 rounded-lg bg-[#52dfcc] px-3.5 py-2 text-xs font-semibold text-[#0c1420] transition hover:bg-[#6ae8d7]"
+      className="inline-flex items-center gap-1.5 rounded-lg bg-[#52dfcc] px-3.5 py-2 text-xs font-semibold text-[#0c1420] transition hover:bg-[#6ae8d7] disabled:cursor-not-allowed disabled:opacity-60"
     >
       <Plus className="h-3.5 w-3.5" aria-hidden="true" />
       Simulate creating an alert
@@ -274,12 +297,10 @@ export function AlertsView({ simulated }: { simulated: boolean }) {
             </div>
             <button
               type="button"
-              onClick={() => {
-                setComposerOpen(false);
-                setPreviewData(null);
-              }}
+              disabled={busy}
+              onClick={closeComposer}
               aria-label="Close alert composer"
-              className="rounded-lg border border-[#2a3e58] p-1.5 text-[#8fa1b8] hover:text-[#eaf1f8]"
+              className="rounded-lg border border-[#2a3e58] p-1.5 text-[#8fa1b8] hover:text-[#eaf1f8] disabled:cursor-not-allowed disabled:opacity-50"
             >
               <X className="h-4 w-4" aria-hidden="true" />
             </button>
@@ -446,7 +467,7 @@ export function AlertsView({ simulated }: { simulated: boolean }) {
         <div className="fs-panel p-5">
           <div className="flex items-start justify-between gap-2">
             <div>
-              <p className="text-xs font-medium text-[#8fa1b8]">Moderate-risk warnings</p>
+              <p className="text-xs font-medium text-[#8fa1b8]">Moderate &amp; low warnings</p>
               <p className="mt-2 text-3xl font-semibold text-[#ffbe66]">
                 {padTwo(activeModerate.length)}
               </p>
@@ -488,7 +509,7 @@ export function AlertsView({ simulated }: { simulated: boolean }) {
             {(
               [
                 { key: "high", label: "Active high risk" },
-                { key: "moderate", label: "Moderate" },
+                { key: "moderate", label: "Moderate & low" },
                 { key: "resolved", label: "Resolved" },
               ] as const
             ).map((tab) => (

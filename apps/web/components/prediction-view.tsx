@@ -91,6 +91,21 @@ export function PredictionView({ simulated }: { simulated: boolean }) {
     router.replace(`/prediction?locality=${encodeURIComponent(nextId)}`, { scroll: false });
   }
 
+  const fallbackOptionsMap = new Map<string, LocalitySummary>();
+  if (data) {
+    fallbackOptionsMap.set(data.locality.id, data.locality);
+    for (const item of data.vulnerableLocalities) {
+      if (!fallbackOptionsMap.has(item.id)) {
+        fallbackOptionsMap.set(item.id, item);
+      }
+    }
+  }
+  const selectorOptions =
+    localities.length > 0 ? localities : Array.from(fallbackOptionsMap.values());
+  const selectedOptionValue =
+    selectorOptions.find((loc) => loc.id === selectedId || loc.slug === selectedId)?.id ??
+    selectedId;
+
   const headerRight = (
     <div className="flex flex-wrap items-center gap-2">
       <label className="sr-only" htmlFor="prediction-locality-select">
@@ -98,11 +113,11 @@ export function PredictionView({ simulated }: { simulated: boolean }) {
       </label>
       <select
         id="prediction-locality-select"
-        value={data?.locality.id ?? selectedId}
+        value={selectedOptionValue}
         onChange={(e) => handleSelectLocality(e.target.value)}
         className="rounded-lg border border-[#2a3e58] bg-[#121d2d] px-3 py-1.5 text-xs font-medium text-[#eaf1f8] outline-none focus:border-[#52dfcc]/60"
       >
-        {(localities.length > 0 ? localities : (data?.vulnerableLocalities ?? [])).map((loc) => (
+        {selectorOptions.map((loc) => (
           <option key={loc.id} value={loc.id}>
             {loc.name} ({loc.wardCode})
           </option>
