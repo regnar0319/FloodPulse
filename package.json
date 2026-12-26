@@ -1,0 +1,25 @@
+{
+  "name": "floodshield",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@10.33.0",
+  "scripts": {
+    "dev": "pnpm --filter @floodshield/web dev",
+    "build": "pnpm -r --if-present build",
+    "lint": "pnpm -r --if-present lint",
+    "typecheck": "pnpm -r --if-present typecheck",
+    "format": "prettier --write \"**/*.{ts,tsx,js,jsx,mjs,cjs,json,md,css,yaml,yml}\"",
+    "format:check": "prettier --check \"**/*.{ts,tsx,js,jsx,mjs,cjs,json,md,css,yaml,yml}\"",
+    "db:migrate": "pnpm --filter @floodshield/db db:migrate",
+    "db:seed": "pnpm --filter @floodshield/db db:seed",
+    "db:reset": "pnpm --filter @floodshield/db db:reset",
+    "demo": "pnpm db:reset && pnpm dev",
+    "test:api": "node apps/web/scripts/smoke-api.mjs",
+    "test:e2e": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.1",
+    "prettier": "^3.5.3",
+    "typescript": "^5.8.2"
+  }
+}

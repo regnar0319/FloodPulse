@@ -1,0 +1,457 @@
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+import { Check, Info, X } from "lucide-react";
+import type {
+  ApiErrorEnvelope,
+  ApiResponseEnvelope,
+  CitizenReportDto,
+  LocalitySummary,
+  SeverityLevel,
+} from "@/lib/api-types";
+import { capitalize, formatIstTime } from "@/lib/format";
+import { EmptyPanel, ErrorPanel, LoadingGrid, PageHeader, RiskBadge } from "./ui-primitives";
+
+const INCIDENT_TYPE_OPTIONS = [
+  { value: "waterlogging", label: "Road waterlogging" },
+  { value: "road_flood", label: "Flooded street" },
+  { value: "overflowing_nallah", label: "Overflowing drainage" },
+  { value: "blocked_drain", label: "Blocked drainage" },
+  { value: "fallen_tree", label: "Fallen tree / debris" },
+] as const;
+
+const SAMPLE_PHOTO_OPTIONS = [
+  { value: "", label: "No sample photo" },
+  { value: "sim://samples/road-waterlogging.jpg", label: "Sample: road waterlogging" },
+  { value: "sim://samples/blocked-drain.jpg", label: "Sample: blocked storm drain" },
+  { value: "sim://samples/underpass-pooling.jpg", label: "Sample: underpass pooling" },
+] as const;
+
+function reportStatusBadgeClass(status: CitizenReportDto["status"]): string {
+  if (status === "verified") {
+    return "border-[#6fe0a5]/40 bg-[#6fe0a5]/12 text-[#6fe0a5]";
+  }
+  if (status === "rejected") {
+    return "border-[#ff7d89]/40 bg-[#ff7d89]/12 text-[#ff7d89]";
+  }
+  return "border-[#ffbe66]/40 bg-[#ffbe66]/12 text-[#ffbe66]";
+}
+
+export function ReportsView({ simulated }: { simulated: boolean }) {
+  const [reports, setReports] = useState<CitizenReportDto[]>([]);
+  const [localities, setLocalities] = useState<LocalitySummary[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+
+  const [reportType, setReportType] = useState("waterlogging");
+  const [localityId, setLocalityId] = useState("loc-dadar");
+  const [severity, setSeverity] = useState<SeverityLevel>("high");
+  const [description, setDescription] = useState("");
+  const [photoRef, setPhotoRef] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [verifyingId, setVerifyingId] = useState<string | null>(null);
+
+  const loadData = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [repRes, locRes] = await Promise.all([fetch("/api/reports"), fetch("/api/localities")]);
+      if (!repRes.ok || !locRes.ok) {
+        throw new Error("Could not load citizen reports.");
+      }
+      const repJson = (await repRes.json()) as ApiResponseEnvelope<CitizenReportDto[]>;
+      const locJson = (await locRes.json()) as ApiResponseEnvelope<LocalitySummary[]>;
+      setReports(repJson.data);
+      setLocalities(locJson.data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load reports.");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadData();
+  }, [loadData]);
+
+  async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!simulated || submitting) return;
+
+    const trimmed = description.trim();
+    if (trimmed.length < 5) {
+      setFeedback({ kind: "err", text: "Description must be at least 5 characters." });
+      return;
+    }
+
+    setSubmitting(true);
+    setFeedback(null);
+    try {
+      const res = await fetch("/api/reports", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          localityId,
+          reportType,
+          severity,
+          description: trimmed,
+          photoRef: photoRef || null,
+          reporterLabel: "Control room exercise",
+        }),
+      });
+      if (!res.ok) {
+        const errJson = (await res.json()) as ApiErrorEnvelope;
+        setFeedback({ kind: "err", text: errJson.error?.message ?? "Failed to submit report." });
+        return;
+      }
+      const json = (await res.json()) as ApiResponseEnvelope<CitizenReportDto>;
+      setReports((prev) => [json.data, ...prev]);
+      setDescription("");
+      setPhotoRef("");
+      setFeedback({ kind: "ok", text: `Submitted report ${json.data.code} as Pending.` });
+    } catch {
+      setFeedback({ kind: "err", text: "Network error submitting report." });
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleVerify(report: CitizenReportDto, nextStatus: "verified" | "rejected") {
+    if (!simulated || verifyingId) return;
+    setVerifyingId(report.id);
+    setFeedback(null);
+    try {
+      const res = await fetch(`/api/reports/${encodeURIComponent(report.id)}/verify`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      if (res.status === 409) {
+        setFeedback({
+          kind: "err",
+          text: `Report ${report.code} was already updated. Queue refreshed.`,
+        });
+        await loadData();
+        return;
+      }
+      if (!res.ok) {
+        const errJson = (await res.json()) as ApiErrorEnvelope;
+        setFeedback({ kind: "err", text: errJson.error?.message ?? "Could not update report." });
+        return;
+      }
+      const json = (await res.json()) as ApiResponseEnvelope<CitizenReportDto>;
+      setReports((prev) => prev.map((r) => (r.id === report.id ? json.data : r)));
+      setFeedback({
+        kind: "ok",
+        text: `Report ${report.code} marked as ${capitalize(nextStatus)}.`,
+      });
+    } catch {
+      setFeedback({ kind: "err", text: "Network error updating report." });
+    } finally {
+      setVerifyingId(null);
+    }
+  }
+
+  const headerRight = simulated ? (
+    <span className="rounded-md border border-[#52dfcc]/35 bg-[#52dfcc]/10 px-3 py-1 text-[10px] font-semibold tracking-[0.12em] text-[#52dfcc] uppercase">
+      Simulation mode
+    </span>
+  ) : null;
+
+  if (loading && reports.length === 0) {
+    return (
+      <div className="space-y-6">
+        <PageHeader
+          sectionNumber="05"
+          title="Citizen reports"
+          subtitle="Submit a waterlogging incident and track verification across Mumbai."
+          rightSlot={headerRight}
+        />
+        <LoadingGrid cards={3} />
+      </div>
+    );
+  }
+
+  if (error) {
+    return (
+      <div className="space-y-6">
+        <PageHeader
+          sectionNumber="05"
+          title="Citizen reports"
+          subtitle="Submit a waterlogging incident and track verification across Mumbai."
+          rightSlot={headerRight}
+        />
+        <ErrorPanel message={error} onRetry={() => void loadData()} />
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-5">
+      <PageHeader
+        sectionNumber="05"
+        title="Citizen reports"
+        subtitle="Submit a waterlogging incident and track verification across Mumbai."
+        rightSlot={headerRight}
+      />
+
+      {feedback ? (
+        <div
+          role="status"
+          className={`rounded-xl border px-4 py-3 text-xs font-medium ${
+            feedback.kind === "ok"
+              ? "border-[#6fe0a5]/40 bg-[#6fe0a5]/10 text-[#6fe0a5]"
+              : "border-[#ff7d89]/40 bg-[#ff7d89]/10 text-[#ff7d89]"
+          }`}
+        >
+          {feedback.text}
+        </div>
+      ) : null}
+
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+        {/* Intake form */}
+        <section className="fs-panel p-5 lg:col-span-4">
+          <h2 className="text-base font-semibold text-[#eaf1f8]">Report an incident</h2>
+          <p className="text-xs text-[#8fa1b8]">Choose details for this report</p>
+
+          {!simulated ? (
+            <div className="mt-4 rounded-lg border border-[#2a3e58] bg-[#0e1726] p-3 text-xs text-[#8fa1b8]">
+              Write actions are disabled while <code>SIMULATION_MODE</code> is false.
+            </div>
+          ) : (
+            <form onSubmit={handleSubmit} className="mt-4 space-y-3.5">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-[#c6d4e5]" htmlFor="rep-type">
+                  Incident type
+                </label>
+                <select
+                  id="rep-type"
+                  value={reportType}
+                  onChange={(e) => setReportType(e.target.value)}
+                  className="w-full rounded-lg border border-[#2a3e58] bg-[#0e1726] px-3 py-2 text-xs text-[#eaf1f8] outline-none focus:border-[#52dfcc]/60"
+                >
+                  {INCIDENT_TYPE_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-medium text-[#c6d4e5]" htmlFor="rep-loc">
+                  Locality
+                </label>
+                <select
+                  id="rep-loc"
+                  value={localityId}
+                  onChange={(e) => setLocalityId(e.target.value)}
+                  className="w-full rounded-lg border border-[#2a3e58] bg-[#0e1726] px-3 py-2 text-xs text-[#eaf1f8] outline-none focus:border-[#52dfcc]/60"
+                >
+                  {localities.map((loc) => (
+                    <option key={loc.id} value={loc.id}>
+                      {loc.name}, Mumbai
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-medium text-[#c6d4e5]" htmlFor="rep-sev">
+                  Waterlogging severity
+                </label>
+                <select
+                  id="rep-sev"
+                  value={severity}
+                  onChange={(e) => setSeverity(e.target.value as SeverityLevel)}
+                  className="w-full rounded-lg border border-[#2a3e58] bg-[#0e1726] px-3 py-2 text-xs text-[#eaf1f8] outline-none focus:border-[#52dfcc]/60"
+                >
+                  <option value="low">Low</option>
+                  <option value="moderate">Moderate</option>
+                  <option value="high">High</option>
+                  <option value="critical">Critical</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-medium text-[#c6d4e5]" htmlFor="rep-desc">
+                  Description
+                </label>
+                <textarea
+                  id="rep-desc"
+                  rows={3}
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                  placeholder="Describe water depth, traffic impact, or drain blockage."
+                  className="w-full rounded-lg border border-[#2a3e58] bg-[#0e1726] px-3 py-2 text-xs text-[#eaf1f8] placeholder-[#647892] outline-none focus:border-[#52dfcc]/60"
+                />
+              </div>
+
+              <div>
+                <label
+                  className="mb-1 block text-xs font-medium text-[#c6d4e5]"
+                  htmlFor="rep-photo"
+                >
+                  Sample photo (no file upload)
+                </label>
+                <select
+                  id="rep-photo"
+                  value={photoRef}
+                  onChange={(e) => setPhotoRef(e.target.value)}
+                  className="w-full rounded-lg border border-[#2a3e58] bg-[#0e1726] px-3 py-2 text-xs text-[#eaf1f8] outline-none focus:border-[#52dfcc]/60"
+                >
+                  {SAMPLE_PHOTO_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <button
+                type="submit"
+                disabled={submitting}
+                className="w-full rounded-lg bg-[#52dfcc] px-4 py-2.5 text-xs font-semibold text-[#0c1420] transition hover:bg-[#6ae8d7] disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {submitting ? "Submitting…" : "Submit sample report"}
+              </button>
+            </form>
+          )}
+
+          <p className="mt-3 flex items-start gap-2 text-[11px] text-[#8fa1b8]">
+            <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#78baff]" aria-hidden="true" />
+            This exercise does not notify emergency services.
+          </p>
+        </section>
+
+        {/* Queue + guide */}
+        <div className="flex flex-col gap-4 lg:col-span-8">
+          <section className="fs-panel p-5">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-base font-semibold text-[#eaf1f8]">Report management</h2>
+                <p className="text-xs text-[#8fa1b8]">
+                  Review incident intake and verification across Mumbai
+                </p>
+              </div>
+              {simulated ? (
+                <span className="rounded-md border border-[#52dfcc]/30 bg-[#52dfcc]/10 px-2.5 py-1 text-[10px] font-semibold tracking-[0.1em] text-[#52dfcc] uppercase">
+                  Simulated queue
+                </span>
+              ) : null}
+            </div>
+
+            {reports.length === 0 ? (
+              <EmptyPanel
+                title="No reports yet"
+                description="Citizen waterlogging reports will appear here."
+              />
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[680px] border-collapse text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-[#1e2d42] text-[11px] font-medium text-[#8fa1b8]">
+                      <th className="py-2.5 pr-3">Code</th>
+                      <th className="py-2.5 pr-3">Location</th>
+                      <th className="py-2.5 pr-3">Type</th>
+                      <th className="py-2.5 pr-3">Time</th>
+                      <th className="py-2.5 pr-3">Status</th>
+                      <th className="py-2.5 pr-3">Severity</th>
+                      {simulated ? <th className="py-2.5 text-right">Actions</th> : null}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#1e2d42]/70">
+                    {reports.map((report) => {
+                      const isPending = report.status === "pending";
+                      const busy = verifyingId === report.id;
+                      return (
+                        <tr key={report.id} className="transition hover:bg-[#162336]/50">
+                          <td className="py-3 pr-3 font-semibold text-[#52dfcc]">{report.code}</td>
+                          <td className="py-3 pr-3 font-medium text-[#eaf1f8]">
+                            {report.localityName}
+                          </td>
+                          <td className="py-3 pr-3 text-[#c6d4e5]">
+                            {capitalize(report.reportType.replaceAll("_", " "))}
+                          </td>
+                          <td className="py-3 pr-3 whitespace-nowrap text-[#8fa1b8]">
+                            {formatIstTime(report.reportedAt)} IST
+                          </td>
+                          <td className="py-3 pr-3">
+                            <span
+                              className={`inline-flex rounded-md border px-2 py-0.5 text-[11px] font-medium ${reportStatusBadgeClass(report.status)}`}
+                            >
+                              {capitalize(report.status)}
+                            </span>
+                          </td>
+                          <td className="py-3 pr-3">
+                            <RiskBadge level={report.severity} compact />
+                          </td>
+                          {simulated ? (
+                            <td className="py-3 text-right">
+                              {isPending ? (
+                                <div className="inline-flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => void handleVerify(report, "verified")}
+                                    className="inline-flex items-center gap-1 rounded border border-[#6fe0a5]/40 bg-[#6fe0a5]/10 px-2 py-1 text-[11px] font-medium text-[#6fe0a5] transition hover:bg-[#6fe0a5]/20 disabled:opacity-50"
+                                  >
+                                    <Check className="h-3 w-3" aria-hidden="true" />
+                                    Verify
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => void handleVerify(report, "rejected")}
+                                    className="inline-flex items-center gap-1 rounded border border-[#ff7d89]/40 bg-[#ff7d89]/10 px-2 py-1 text-[11px] font-medium text-[#ff7d89] transition hover:bg-[#ff7d89]/20 disabled:opacity-50"
+                                  >
+                                    <X className="h-3 w-3" aria-hidden="true" />
+                                    Reject
+                                  </button>
+                                </div>
+                              ) : (
+                                <span className="text-[11px] text-[#647892]">Reviewed</span>
+                              )}
+                            </td>
+                          ) : null}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+
+          <section className="fs-panel p-5">
+            <h2 className="text-base font-semibold text-[#eaf1f8]">Verification guide</h2>
+            <p className="text-xs text-[#8fa1b8]">
+              Status reflects review of the report, not a public flood declaration.
+            </p>
+            <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="rounded-lg border border-[#1e2d42] bg-[#0e1726] p-3">
+                <span className="inline-flex rounded border border-[#ffbe66]/40 bg-[#ffbe66]/12 px-2 py-0.5 text-[11px] font-medium text-[#ffbe66]">
+                  Pending
+                </span>
+                <p className="mt-2 text-xs text-[#8fa1b8]">Awaiting duty officer review</p>
+              </div>
+              <div className="rounded-lg border border-[#1e2d42] bg-[#0e1726] p-3">
+                <span className="inline-flex rounded border border-[#6fe0a5]/40 bg-[#6fe0a5]/12 px-2 py-0.5 text-[11px] font-medium text-[#6fe0a5]">
+                  Verified
+                </span>
+                <p className="mt-2 text-xs text-[#8fa1b8]">Confirmed by the control room team</p>
+              </div>
+              <div className="rounded-lg border border-[#1e2d42] bg-[#0e1726] p-3">
+                <span className="inline-flex rounded border border-[#ff7d89]/40 bg-[#ff7d89]/12 px-2 py-0.5 text-[11px] font-medium text-[#ff7d89]">
+                  Rejected
+                </span>
+                <p className="mt-2 text-xs text-[#8fa1b8]">Duplicate or insufficient detail</p>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+  );
+}
