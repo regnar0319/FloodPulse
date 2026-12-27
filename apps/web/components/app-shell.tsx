@@ -3,7 +3,7 @@
 import type { ReactNode } from "react";
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { usePathname, useRouter } from "next/navigation";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import {
   Activity,
   Bell,
@@ -21,23 +21,26 @@ import {
   TrendingUp,
   User,
 } from "lucide-react";
-import type { ApiResponseEnvelope, LocalitySummary } from "@/lib/api-types";
+import { API_DATA_SHAPES, fetchApiData } from "@/lib/api-client";
+import type { LocalitySummary } from "@/lib/api-types";
 import { formatIstDateTime, riskLabel } from "@/lib/format";
+import { localityHref } from "@/lib/locality-selection";
 
 interface NavItem {
   href: string;
   label: string;
+  shortLabel: string;
   icon: typeof LayoutGrid;
 }
 
 const PRIMARY_NAV: NavItem[] = [
-  { href: "/", label: "Overview", icon: LayoutGrid },
-  { href: "/map", label: "Flood Risk Map", icon: MapIcon },
-  { href: "/weather", label: "Weather Monitoring", icon: CloudRain },
-  { href: "/prediction", label: "Flood Prediction", icon: TrendingUp },
-  { href: "/reports", label: "Citizen Reports", icon: FileWarning },
-  { href: "/alerts", label: "Emergency Alerts", icon: Bell },
-  { href: "/response", label: "Response & Routes", icon: Route },
+  { href: "/", label: "Overview", shortLabel: "Overview", icon: LayoutGrid },
+  { href: "/map", label: "Flood Risk Map", shortLabel: "Map", icon: MapIcon },
+  { href: "/weather", label: "Weather Monitoring", shortLabel: "Weather", icon: CloudRain },
+  { href: "/prediction", label: "Flood Prediction", shortLabel: "Prediction", icon: TrendingUp },
+  { href: "/reports", label: "Citizen Reports", shortLabel: "Reports", icon: FileWarning },
+  { href: "/alerts", label: "Emergency Alerts", shortLabel: "Alerts", icon: Bell },
+  { href: "/response", label: "Response & Routes", shortLabel: "Response", icon: Route },
 ];
 
 export interface AppShellProps {
@@ -49,12 +52,21 @@ export interface AppShellProps {
 export function AppShell({ children, simulated, initialTimestampIso }: AppShellProps) {
   const pathname = usePathname();
   const router = useRouter();
+  const searchParams = useSearchParams();
+  const currentSearch = searchParams.toString();
+  const requestedLocalityId = searchParams.get("locality");
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<LocalitySummary[]>([]);
   const [resultsQuery, setResultsQuery] = useState<string | null>(null);
+  const [searchError, setSearchError] = useState<string | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchLoading, setSearchLoading] = useState(false);
+  const [searchAttempt, setSearchAttempt] = useState(0);
   const [activeIndex, setActiveIndex] = useState(-1);
+  const [selectedLocality, setSelectedLocality] = useState<LocalitySummary | null>(null);
+  const [selectedLocalityStatus, setSelectedLocalityStatus] = useState<
+    "idle" | "loading" | "not-found" | "error"
+  >("idle");
   const inputRef = useRef<HTMLInputElement>(null);
   const searchBoxRef = useRef<HTMLDivElement>(null);
 
@@ -84,8 +96,50 @@ export function AppShell({ children, simulated, initialTimestampIso }: AppShellP
   }, []);
 
   useEffect(() => {
+    if (!requestedLocalityId) {
+      setSelectedLocality(null);
+      setSelectedLocalityStatus("idle");
+      return;
+    }
+
+    if (
+      selectedLocality &&
+      (selectedLocality.id === requestedLocalityId || selectedLocality.slug === requestedLocalityId)
+    ) {
+      setSelectedLocalityStatus("idle");
+      return;
+    }
+
+    const controller = new AbortController();
+    setSelectedLocalityStatus("loading");
+
+    void fetchApiData<LocalitySummary[]>(
+      "/api/localities",
+      { signal: controller.signal },
+      API_DATA_SHAPES.localities,
+    )
+      .then((localities) => {
+        if (controller.signal.aborted) return;
+        const locality =
+          localities.find(
+            (candidate) =>
+              candidate.id === requestedLocalityId || candidate.slug === requestedLocalityId,
+          ) ?? null;
+        setSelectedLocality(locality);
+        setSelectedLocalityStatus(locality ? "idle" : "not-found");
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setSelectedLocalityStatus("error");
+        }
+      });
+
+    return () => controller.abort();
+  }, [requestedLocalityId, selectedLocality]);
+
+  useEffect(() => {
     const trimmed = query.trim();
-    if (!searchOpen && trimmed.length === 0) {
+    if (!searchOpen) {
       return;
     }
 
@@ -93,22 +147,20 @@ export function AppShell({ children, simulated, initialTimestampIso }: AppShellP
     const timer = window.setTimeout(async () => {
       setSearchLoading(true);
       try {
-        const res = await fetch(`/api/localities?q=${encodeURIComponent(trimmed)}`, {
-          signal: controller.signal,
-        });
-        if (!res.ok) {
-          setResults([]);
-          setResultsQuery(null);
-          return;
-        }
-        const json = (await res.json()) as ApiResponseEnvelope<LocalitySummary[]>;
-        setResults(json.data.slice(0, 8));
+        const localities = await fetchApiData<LocalitySummary[]>(
+          `/api/localities?q=${encodeURIComponent(trimmed)}`,
+          { signal: controller.signal },
+          API_DATA_SHAPES.localities,
+        );
+        setResults(localities.slice(0, 8));
         setResultsQuery(trimmed);
+        setSearchError(null);
         setActiveIndex(-1);
-      } catch {
+      } catch (error) {
         if (!controller.signal.aborted) {
           setResults([]);
           setResultsQuery(null);
+          setSearchError(error instanceof Error ? error.message : "Locality search failed.");
         }
       } finally {
         if (!controller.signal.aborted) {
@@ -121,20 +173,30 @@ export function AppShell({ children, simulated, initialTimestampIso }: AppShellP
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [query, searchOpen]);
+  }, [query, searchOpen, searchAttempt]);
 
   function selectLocality(locality: LocalitySummary) {
     setQuery("");
     setResults([]);
     setResultsQuery(null);
+    setSearchError(null);
     setSearchOpen(false);
     setActiveIndex(-1);
-    router.push(`/map?locality=${encodeURIComponent(locality.id)}`);
+    setSelectedLocality(locality);
+    setSelectedLocalityStatus("idle");
+    router.push(localityHref("/map", currentSearch, locality.id));
+  }
+
+  function retrySearch() {
+    setSearchError(null);
+    setSearchLoading(true);
+    setSearchAttempt((attempt) => attempt + 1);
   }
 
   function handleSearchKeyDown(event: React.KeyboardEvent<HTMLInputElement>) {
     if (!searchOpen && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
       setSearchOpen(true);
+      setSearchLoading(true);
       return;
     }
     if (event.key === "Escape") {
@@ -150,15 +212,11 @@ export function AppShell({ children, simulated, initialTimestampIso }: AppShellP
       setActiveIndex((prev) =>
         results.length === 0 ? -1 : prev <= 0 ? results.length - 1 : prev - 1,
       );
-    } else if (
-      event.key === "Enter" &&
-      !searchLoading &&
-      resultsQuery === query.trim() &&
-      activeIndex >= 0 &&
-      results[activeIndex]
-    ) {
+    } else if (event.key === "Enter" && !searchLoading && resultsQuery === query.trim()) {
+      const selectionIndex = activeIndex >= 0 ? activeIndex : 0;
+      if (!results[selectionIndex]) return;
       event.preventDefault();
-      selectLocality(results[activeIndex]);
+      selectLocality(results[selectionIndex]);
     }
   }
 
@@ -168,11 +226,29 @@ export function AppShell({ children, simulated, initialTimestampIso }: AppShellP
       : undefined;
 
   const timestampText = formatIstDateTime(initialTimestampIso);
+  const currentLocality =
+    selectedLocality &&
+    (selectedLocality.id === requestedLocalityId || selectedLocality.slug === requestedLocalityId)
+      ? selectedLocality
+      : null;
+  const locationText = currentLocality
+    ? `${currentLocality.name}, Mumbai`
+    : requestedLocalityId
+      ? selectedLocalityStatus === "error"
+        ? "Locality unavailable"
+        : selectedLocalityStatus === "not-found"
+          ? "Locality not found"
+          : "Loading locality…"
+      : "Mumbai, Maharashtra";
+
+  function preserveSearch(href: string): string {
+    return currentSearch ? `${href}?${currentSearch}` : href;
+  }
 
   return (
-    <div className="flex min-h-screen bg-[#0c1420] text-[#eaf1f8]">
+    <div className="flex min-h-screen flex-col bg-[#0c1420] text-[#eaf1f8] lg:flex-row">
       {/* Sidebar */}
-      <aside className="sticky top-0 flex h-screen w-[228px] shrink-0 flex-col border-r border-[#1e2d42] bg-[#111a29]">
+      <aside className="sticky top-0 hidden h-screen w-[228px] shrink-0 flex-col border-r border-[#1e2d42] bg-[#111a29] lg:flex">
         <div className="flex items-center gap-3 px-5 pt-5 pb-6">
           <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-[#52dfcc]/30 bg-[#52dfcc]/12 text-[#52dfcc]">
             <Shield className="h-4.5 w-4.5" aria-hidden="true" />
@@ -199,7 +275,8 @@ export function AppShell({ children, simulated, initialTimestampIso }: AppShellP
               return (
                 <li key={item.href}>
                   <Link
-                    href={item.href}
+                    href={preserveSearch(item.href)}
+                    aria-current={isActive ? "page" : undefined}
                     className={`flex items-center gap-3 rounded-lg border px-3 py-2 text-[13px] font-medium transition ${
                       isActive
                         ? "border-[#52dfcc]/35 bg-[#52dfcc]/12 text-[#52dfcc]"
@@ -217,7 +294,8 @@ export function AppShell({ children, simulated, initialTimestampIso }: AppShellP
           <div className="my-4 border-t border-[#1e2d42]" />
 
           <Link
-            href="/settings"
+            href={preserveSearch("/settings")}
+            aria-current={pathname.startsWith("/settings") ? "page" : undefined}
             className={`flex items-center gap-3 rounded-lg border px-3 py-2 text-[13px] font-medium transition ${
               pathname.startsWith("/settings")
                 ? "border-[#52dfcc]/35 bg-[#52dfcc]/12 text-[#52dfcc]"
@@ -252,13 +330,18 @@ export function AppShell({ children, simulated, initialTimestampIso }: AppShellP
       {/* Main area */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Top bar */}
-        <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-4 border-b border-[#1e2d42] bg-[#0c1420]/95 px-5 backdrop-blur">
-          <div className="flex min-w-0 items-center gap-2 text-sm text-[#eaf1f8]">
+        <header className="sticky top-0 z-30 flex min-h-16 flex-wrap items-center justify-between gap-3 border-b border-[#1e2d42] bg-[#0c1420]/95 px-3 py-3 backdrop-blur sm:px-5 lg:flex-nowrap">
+          <div className="flex min-w-0 flex-1 items-center gap-2 text-sm text-[#eaf1f8] lg:flex-none">
             <MapPin className="h-4 w-4 shrink-0 text-[#52dfcc]" aria-hidden="true" />
-            <span className="truncate font-medium">Mumbai, Maharashtra</span>
+            <span className="truncate font-medium" aria-live="polite">
+              {locationText}
+            </span>
           </div>
 
-          <div ref={searchBoxRef} className="relative w-full max-w-[300px]">
+          <div
+            ref={searchBoxRef}
+            className="relative order-3 w-full max-w-none lg:order-none lg:max-w-[300px] lg:flex-1"
+          >
             <Search
               className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-[#647892]"
               aria-hidden="true"
@@ -267,19 +350,28 @@ export function AppShell({ children, simulated, initialTimestampIso }: AppShellP
               ref={inputRef}
               type="search"
               value={query}
-              onFocus={() => setSearchOpen(true)}
+              onFocus={() => {
+                setSearchOpen(true);
+                setSearchLoading(true);
+              }}
               onChange={(e) => {
                 setQuery(e.target.value);
                 setResults([]);
                 setResultsQuery(null);
+                setSearchError(null);
                 setActiveIndex(-1);
                 setSearchOpen(true);
+                setSearchLoading(true);
               }}
               onKeyDown={handleSearchKeyDown}
               placeholder="Search locality..."
               aria-label="Search locality"
               aria-expanded={searchOpen}
-              aria-controls="locality-search-listbox"
+              aria-controls={
+                searchOpen && !searchLoading && !searchError && results.length > 0
+                  ? "locality-search-listbox"
+                  : undefined
+              }
               aria-activedescendant={activeOptionId}
               aria-autocomplete="list"
               role="combobox"
@@ -290,17 +382,28 @@ export function AppShell({ children, simulated, initialTimestampIso }: AppShellP
             </kbd>
 
             {searchOpen ? (
-              <div
-                id="locality-search-listbox"
-                role="listbox"
-                className="absolute top-full right-0 left-0 z-50 mt-1.5 overflow-hidden rounded-xl border border-[#2a3e58] bg-[#121d2d] shadow-2xl"
-              >
+              <div className="absolute top-full right-0 left-0 z-50 mt-1.5 overflow-hidden rounded-xl border border-[#2a3e58] bg-[#121d2d] shadow-2xl">
                 {searchLoading ? (
-                  <p className="px-3 py-2.5 text-xs text-[#8fa1b8]">Searching localities…</p>
+                  <p role="status" className="px-3 py-2.5 text-xs text-[#8fa1b8]">
+                    Searching localities…
+                  </p>
+                ) : searchError ? (
+                  <div role="alert" className="flex items-center justify-between gap-3 px-3 py-2.5">
+                    <p className="min-w-0 text-xs text-[#ff7d89]">Search failed: {searchError}</p>
+                    <button
+                      type="button"
+                      onClick={retrySearch}
+                      className="shrink-0 rounded-md border border-[#2a3e58] px-2 py-1 text-[11px] text-[#eaf1f8] hover:border-[#52dfcc]/60 hover:text-[#52dfcc]"
+                    >
+                      Retry
+                    </button>
+                  </div>
                 ) : results.length === 0 ? (
-                  <p className="px-3 py-2.5 text-xs text-[#8fa1b8]">No matching localities</p>
+                  <p role="status" className="px-3 py-2.5 text-xs text-[#8fa1b8]">
+                    {query.trim() ? "No matching localities" : "No localities available"}
+                  </p>
                 ) : (
-                  <ul>
+                  <ul id="locality-search-listbox" role="listbox">
                     {results.map((loc, idx) => (
                       <li key={loc.id}>
                         <button
@@ -342,7 +445,7 @@ export function AppShell({ children, simulated, initialTimestampIso }: AppShellP
             ) : null}
           </div>
 
-          <div className="hidden items-center gap-3 md:flex">
+          <div className="hidden items-center gap-3 lg:flex">
             <div className="flex items-center gap-1.5 text-xs text-[#8fa1b8] whitespace-nowrap">
               <Clock className="h-3.5 w-3.5 text-[#647892]" aria-hidden="true" />
               <span>{timestampText}</span>
@@ -354,7 +457,7 @@ export function AppShell({ children, simulated, initialTimestampIso }: AppShellP
             </span>
 
             <Link
-              href="/alerts"
+              href={preserveSearch("/alerts")}
               aria-label="Open alerts"
               className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#1e2d42] bg-[#121d2d] text-[#8fa1b8] transition hover:border-[#2a3e58] hover:text-[#eaf1f8]"
             >
@@ -372,6 +475,38 @@ export function AppShell({ children, simulated, initialTimestampIso }: AppShellP
             </div>
           </div>
         </header>
+
+        <nav
+          className="overflow-x-auto border-b border-[#1e2d42] bg-[#111a29] lg:hidden"
+          aria-label="Primary navigation"
+        >
+          <ul className="flex w-max min-w-full gap-1 px-2 py-2">
+            {[
+              ...PRIMARY_NAV,
+              { href: "/settings", label: "Settings", shortLabel: "Settings", icon: Settings },
+            ].map((item) => {
+              const isActive =
+                item.href === "/" ? pathname === "/" : pathname.startsWith(item.href);
+              const Icon = item.icon;
+              return (
+                <li key={item.href}>
+                  <Link
+                    href={preserveSearch(item.href)}
+                    aria-current={isActive ? "page" : undefined}
+                    className={`flex items-center gap-2 whitespace-nowrap rounded-lg border px-3 py-2 text-xs font-medium transition ${
+                      isActive
+                        ? "border-[#52dfcc]/35 bg-[#52dfcc]/12 text-[#52dfcc]"
+                        : "border-transparent text-[#8fa1b8] hover:bg-[#162336] hover:text-[#eaf1f8]"
+                    }`}
+                  >
+                    <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    {item.shortLabel}
+                  </Link>
+                </li>
+              );
+            })}
+          </ul>
+        </nav>
 
         {/* Page body */}
         <main className="mx-auto w-full max-w-[1440px] flex-1 px-5 py-6">{children}</main>

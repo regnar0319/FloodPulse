@@ -1,13 +1,14 @@
 import { getOverviewData } from "@floodshield/db";
 import { PageHeader } from "@/components/ui-primitives";
 import { formatIstDateTime } from "@/lib/format";
+import { isMapApiKeyConfigured } from "@/lib/map-config";
 import { isSimulationMode } from "@/lib/simulation";
 
 export const dynamic = "force-dynamic";
 
 export default async function SettingsPage() {
   const simulated = isSimulationMode();
-  const cartoKeyConfigured = Boolean(process.env.NEXT_PUBLIC_MAPS_API_KEY?.trim());
+  const mapApiKeyConfigured = isMapApiKeyConfigured();
 
   let demoTimeText = "Unavailable";
   try {
@@ -52,8 +53,8 @@ export default async function SettingsPage() {
           </div>
 
           <div className="flex items-center justify-between py-3">
-            <dt className="text-[#8fa1b8]">CARTO key configured</dt>
-            <dd className="font-medium text-[#eaf1f8]">{cartoKeyConfigured ? "Yes" : "No"}</dd>
+            <dt className="text-[#8fa1b8]">Map tile API key configured</dt>
+            <dd className="font-medium text-[#eaf1f8]">{mapApiKeyConfigured ? "Yes" : "No"}</dd>
           </div>
 
           <div className="flex items-center justify-between gap-4 py-3">

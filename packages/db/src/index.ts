@@ -11,7 +11,9 @@ export {
   getShellTimestamp,
   getWeatherData,
   listAlerts,
+  listOperationalAuditEvents,
   listReports,
+  resolveSimulatedAlert,
   searchLocalities,
   verifyReport,
 } from "./queries";

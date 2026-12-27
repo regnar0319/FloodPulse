@@ -14,97 +14,129 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import type { ApiResponseEnvelope, LocalitySummary, PredictionResponse } from "@/lib/api-types";
-import { capitalize } from "@/lib/format";
+import { API_DATA_SHAPES, ApiRequestError, fetchApiData, fetchApiEnvelope } from "@/lib/api-client";
+import type { LocalitySummary, PredictionResponse } from "@/lib/api-types";
+import { isTimestampStale } from "@/lib/data-freshness";
+import { capitalize, formatIstDateTime } from "@/lib/format";
+import { localityHref, resolveLocality } from "@/lib/locality-selection";
+import { useFreshnessClock } from "@/lib/use-freshness-clock";
 import { EmptyPanel, ErrorPanel, LoadingGrid, PageHeader, RiskBadge } from "./ui-primitives";
-
-function clampPct(value: number): number {
-  return Math.max(8, Math.min(100, Math.round(value)));
-}
 
 export function PredictionView({ simulated }: { simulated: boolean }) {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const requestedLocality = searchParams.get("locality") ?? "dadar";
+  const requestedLocality = searchParams.get("locality");
 
   const [localities, setLocalities] = useState<LocalitySummary[]>([]);
-  const [selectedId, setSelectedId] = useState<string>(requestedLocality);
+  const [localitiesLoading, setLocalitiesLoading] = useState(true);
+  const [localitiesError, setLocalitiesError] = useState<string | null>(null);
   const [data, setData] = useState<PredictionResponse | null>(null);
+  const [generatedAt, setGeneratedAt] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const reqIdRef = useRef(0);
+  const requestIdRef = useRef(0);
+  const now = useFreshnessClock();
 
-  useEffect(() => {
-    if (requestedLocality) {
-      setSelectedId(requestedLocality);
+  const loadLocalities = useCallback(async (signal?: AbortSignal) => {
+    setLocalitiesLoading(true);
+    setLocalitiesError(null);
+    try {
+      setLocalities(
+        await fetchApiData<LocalitySummary[]>(
+          "/api/localities",
+          { signal },
+          API_DATA_SHAPES.localities,
+        ),
+      );
+    } catch (err) {
+      if (!signal?.aborted) {
+        setLocalitiesError(err instanceof Error ? err.message : "Failed to load localities.");
+      }
+    } finally {
+      if (!signal?.aborted) {
+        setLocalitiesLoading(false);
+      }
     }
-  }, [requestedLocality]);
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
-    fetch("/api/localities", { signal: controller.signal })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((json: ApiResponseEnvelope<LocalitySummary[]> | null) => {
-        if (json?.data) {
-          setLocalities(json.data);
-        }
-      })
-      .catch(() => {
-        // Non-fatal: selector falls back to vulnerable list if available.
-      });
+    void loadLocalities(controller.signal);
     return () => controller.abort();
-  }, []);
+  }, [loadLocalities]);
 
-  const loadPrediction = useCallback(async (localityId: string) => {
-    const requestId = ++reqIdRef.current;
+  const selectedLocality =
+    resolveLocality(localities, requestedLocality) ??
+    (localitiesError &&
+    requestedLocality &&
+    (data?.locality.id === requestedLocality || data?.locality.slug === requestedLocality)
+      ? data.locality
+      : null);
+  const predictionLocalityId =
+    resolveLocality(localities, requestedLocality)?.id ??
+    (localitiesError ? requestedLocality : null);
+
+  useEffect(() => {
+    const locality = resolveLocality(localities, requestedLocality);
+    if (requestedLocality && locality && requestedLocality !== locality.id) {
+      router.replace(localityHref("/prediction", searchParams.toString(), locality.id), {
+        scroll: false,
+      });
+    }
+  }, [localities, requestedLocality, router, searchParams]);
+
+  const loadPrediction = useCallback(async (localityId: string, signal?: AbortSignal) => {
+    const requestId = ++requestIdRef.current;
     setLoading(true);
     setError(null);
+    setData(null);
+    setGeneratedAt(null);
     try {
-      const res = await fetch(`/api/predictions/${encodeURIComponent(localityId)}`);
-      if (res.status === 404) {
-        throw new Error(`Locality "${localityId}" was not found.`);
-      }
-      if (!res.ok) {
-        throw new Error("Could not load prediction details.");
-      }
-      const json = (await res.json()) as ApiResponseEnvelope<PredictionResponse>;
-      if (requestId === reqIdRef.current) {
-        setData(json.data);
+      const response = await fetchApiEnvelope<PredictionResponse>(
+        `/api/predictions/${encodeURIComponent(localityId)}`,
+        { signal },
+        API_DATA_SHAPES.prediction,
+      );
+      if (requestId === requestIdRef.current) {
+        setData(response.data);
+        setGeneratedAt(response.meta.generatedAt);
       }
     } catch (err) {
-      if (requestId === reqIdRef.current) {
-        setError(err instanceof Error ? err.message : "Failed to load prediction.");
+      if (signal?.aborted || requestId !== requestIdRef.current) {
+        return;
       }
+      setError(
+        err instanceof ApiRequestError && err.status === 404
+          ? `Locality "${localityId}" was not found.`
+          : err instanceof Error
+            ? err.message
+            : "Failed to load prediction.",
+      );
     } finally {
-      if (requestId === reqIdRef.current) {
+      if (!signal?.aborted && requestId === requestIdRef.current) {
         setLoading(false);
       }
     }
   }, []);
 
   useEffect(() => {
-    void loadPrediction(selectedId);
-  }, [selectedId, loadPrediction]);
+    if (!predictionLocalityId) return;
+    const controller = new AbortController();
+    void loadPrediction(predictionLocalityId, controller.signal);
+    return () => controller.abort();
+  }, [predictionLocalityId, loadPrediction]);
 
   function handleSelectLocality(nextId: string) {
-    setSelectedId(nextId);
-    router.replace(`/prediction?locality=${encodeURIComponent(nextId)}`, { scroll: false });
+    router.replace(localityHref("/prediction", searchParams.toString(), nextId), { scroll: false });
   }
 
-  const fallbackOptionsMap = new Map<string, LocalitySummary>();
-  if (data) {
-    fallbackOptionsMap.set(data.locality.id, data.locality);
-    for (const item of data.vulnerableLocalities) {
-      if (!fallbackOptionsMap.has(item.id)) {
-        fallbackOptionsMap.set(item.id, item);
-      }
-    }
-  }
-  const selectorOptions =
-    localities.length > 0 ? localities : Array.from(fallbackOptionsMap.values());
-  const selectedOptionValue =
-    selectorOptions.find((loc) => loc.id === selectedId || loc.slug === selectedId)?.id ??
-    selectedId;
+  const selectorLocalities =
+    localities.length > 0
+      ? localities
+      : data
+        ? [data.locality, ...data.vulnerableLocalities.filter((loc) => loc.id !== data.locality.id)]
+        : [];
+  const selectedOption = resolveLocality(selectorLocalities, requestedLocality);
 
   const headerRight = (
     <div className="flex flex-wrap items-center gap-2">
@@ -113,11 +145,12 @@ export function PredictionView({ simulated }: { simulated: boolean }) {
       </label>
       <select
         id="prediction-locality-select"
-        value={selectedOptionValue}
+        value={selectedOption?.id ?? ""}
+        disabled={localitiesLoading || selectorLocalities.length === 0}
         onChange={(e) => handleSelectLocality(e.target.value)}
         className="rounded-lg border border-[#2a3e58] bg-[#121d2d] px-3 py-1.5 text-xs font-medium text-[#eaf1f8] outline-none focus:border-[#52dfcc]/60"
       >
-        {selectorOptions.map((loc) => (
+        {selectorLocalities.map((loc) => (
           <option key={loc.id} value={loc.id}>
             {loc.name} ({loc.wardCode})
           </option>
@@ -125,13 +158,54 @@ export function PredictionView({ simulated }: { simulated: boolean }) {
       </select>
       {simulated ? (
         <span className="rounded-md border border-[#52dfcc]/35 bg-[#52dfcc]/10 px-3 py-1.5 text-[10px] font-semibold tracking-[0.12em] text-[#52dfcc] uppercase">
-          Illustrative model
+          Simulation mode
         </span>
       ) : null}
+      <span className="rounded-md border border-[#ffbe66]/35 bg-[#ffbe66]/10 px-3 py-1.5 text-[10px] font-semibold tracking-[0.12em] text-[#ffbe66] uppercase">
+        Illustrative model
+      </span>
     </div>
   );
 
-  if (loading && !data) {
+  if (localitiesError && !requestedLocality) {
+    return (
+      <div className="space-y-6">
+        <PageHeader
+          sectionNumber="04"
+          title="Flood prediction"
+          subtitle="Compare hyperlocal waterlogging risk and see what drives the estimate."
+          rightSlot={headerRight}
+        />
+        <ErrorPanel message={localitiesError} onRetry={() => void loadLocalities()} />
+      </div>
+    );
+  }
+
+  if (!localitiesLoading && !localitiesError && localities.length === 0) {
+    return (
+      <div className="space-y-6">
+        <PageHeader
+          sectionNumber="04"
+          title="Flood prediction"
+          subtitle="Compare hyperlocal waterlogging risk and see what drives the estimate."
+          rightSlot={headerRight}
+        />
+        <EmptyPanel
+          title="No localities available"
+          description="Prediction details need at least one locality from the API."
+        />
+      </div>
+    );
+  }
+
+  if (
+    localitiesLoading ||
+    loading ||
+    (!error &&
+      data !== null &&
+      selectedLocality !== null &&
+      data.locality.id !== selectedLocality.id)
+  ) {
     return (
       <div className="space-y-6">
         <PageHeader
@@ -145,7 +219,21 @@ export function PredictionView({ simulated }: { simulated: boolean }) {
     );
   }
 
-  if (error || !data) {
+  if (loading) {
+    return (
+      <div className="space-y-6">
+        <PageHeader
+          sectionNumber="04"
+          title="Flood prediction"
+          subtitle="Compare hyperlocal waterlogging risk and see what drives the estimate."
+          rightSlot={headerRight}
+        />
+        <LoadingGrid cards={3} />
+      </div>
+    );
+  }
+
+  if (error || !data || !selectedLocality || data.locality.id !== selectedLocality.id) {
     return (
       <div className="space-y-6">
         <PageHeader
@@ -156,7 +244,7 @@ export function PredictionView({ simulated }: { simulated: boolean }) {
         />
         <ErrorPanel
           message={error ?? "No prediction data available."}
-          onRetry={() => void loadPrediction(selectedId)}
+          onRetry={() => void loadPrediction(predictionLocalityId ?? selectedLocality?.id ?? "")}
         />
       </div>
     );
@@ -165,48 +253,7 @@ export function PredictionView({ simulated }: { simulated: boolean }) {
   const loc = data.locality;
   const estimateLabel = data.probability !== null ? `${data.probability}%` : "Unavailable";
   const severityLabel = data.severity ? capitalize(data.severity) : "Unavailable";
-
-  const drainageInfluence =
-    loc.drainageStatus === "critical"
-      ? 95
-      : loc.drainageStatus === "blocked"
-        ? 85
-        : loc.drainageStatus === "constrained"
-          ? 65
-          : 25;
-
-  const factorBars = [
-    {
-      label: "Rainfall intensity",
-      valueText: `${loc.rainMmHr} mm/hr`,
-      pct: clampPct(loc.rainMmHr),
-      color: "#ff7d89",
-    },
-    {
-      label: "Ground elevation",
-      valueText: `${loc.elevationM} m above MSL`,
-      pct: clampPct(100 - loc.elevationM * 4),
-      color: "#ffbe66",
-    },
-    {
-      label: "Drainage capacity",
-      valueText: capitalize(loc.drainageStatus),
-      pct: drainageInfluence,
-      color: "#ffbe66",
-    },
-    {
-      label: "Historical flooding",
-      valueText: `${loc.floodHistoryYears} of ${loc.floodHistoryTotalYears} monsoons`,
-      pct: clampPct((loc.floodHistoryYears / Math.max(1, loc.floodHistoryTotalYears)) * 100),
-      color: "#78baff",
-    },
-    {
-      label: "Water-level reading",
-      valueText: `${loc.waterLevelM.toFixed(2)} m`,
-      pct: clampPct((loc.waterLevelM / 0.6) * 100),
-      color: "#52dfcc",
-    },
-  ];
+  const localityDataIsStale = now !== null && isTimestampStale(loc.updatedAt, now);
 
   const scenarioPoint = data.probability !== null ? { x: loc.rainMmHr, y: data.probability } : null;
 
@@ -233,7 +280,10 @@ export function PredictionView({ simulated }: { simulated: boolean }) {
               <Droplets className="h-4 w-4" aria-hidden="true" />
             </div>
           </div>
-          <p className="mt-3 text-xs text-[#8fa1b8]">{loc.name} · next 2 hours</p>
+          <p className="mt-3 text-xs text-[#8fa1b8]">{loc.name} · illustrative index</p>
+          <p className="mt-1 text-[10px] text-[#8fa1b8]">
+            Estimate generated {formatIstDateTime(generatedAt)}
+          </p>
         </div>
 
         <div className="fs-panel p-5">
@@ -375,24 +425,29 @@ export function PredictionView({ simulated }: { simulated: boolean }) {
           <h2 className="text-base font-semibold text-[#eaf1f8]">
             What drives {loc.name}&apos;s risk
           </h2>
-          <p className="text-xs text-[#8fa1b8]">Illustrative contributors · relative influence</p>
+          <p className="text-xs text-[#8fa1b8]">
+            Values stored for this locality; no inferred weighting.
+          </p>
 
-          <ul className="mt-5 space-y-4">
-            {factorBars.map((factor) => (
-              <li key={factor.label}>
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-medium text-[#eaf1f8]">{factor.label}</span>
-                  <span className="text-[#8fa1b8]">{factor.valueText}</span>
+          {Object.keys(data.factors).length === 0 ? (
+            <p className="mt-4 rounded-lg border border-[#1e2d42] bg-[#0e1726] p-3 text-xs text-[#8fa1b8]">
+              No prediction factors were returned for {loc.name}.
+            </p>
+          ) : (
+            <dl className="mt-5 space-y-3">
+              {Object.entries(data.factors).map(([key, value]) => (
+                <div
+                  key={key}
+                  className="flex items-start justify-between gap-4 border-b border-[#1e2d42]/70 pb-2 text-xs"
+                >
+                  <dt className="font-medium text-[#eaf1f8]">
+                    {capitalize(key.replaceAll("_", " "))}
+                  </dt>
+                  <dd className="text-right text-[#8fa1b8]">{String(value)}</dd>
                 </div>
-                <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[#1e2d42]">
-                  <div
-                    className="h-full rounded-full"
-                    style={{ width: `${factor.pct}%`, backgroundColor: factor.color }}
-                  />
-                </div>
-              </li>
-            ))}
-          </ul>
+              ))}
+            </dl>
+          )}
         </div>
       </section>
 
@@ -429,7 +484,7 @@ export function PredictionView({ simulated }: { simulated: boolean }) {
                     >
                       <td className="py-3 pr-4 font-medium text-[#eaf1f8]">
                         <Link
-                          href={`/prediction?locality=${encodeURIComponent(item.id)}`}
+                          href={localityHref("/prediction", searchParams.toString(), item.id)}
                           className="rounded-sm hover:text-[#52dfcc] hover:underline focus-visible:ring-2 focus-visible:ring-[#52dfcc]/70 focus-visible:outline-none"
                         >
                           {item.name}
@@ -486,12 +541,24 @@ export function PredictionView({ simulated }: { simulated: boolean }) {
             )}
           </div>
 
-          <div className="fs-panel flex items-start gap-2.5 p-4 text-xs text-[#8fa1b8]">
-            <Info className="mt-0.5 h-4 w-4 shrink-0 text-[#78baff]" aria-hidden="true" />
-            <p>
-              Illustrative prototype outputs, not a validated public safety forecast. Do not use for
-              emergency dispatch decisions without field verification.
-            </p>
+          <div className="fs-panel flex flex-col gap-3 p-4 text-xs text-[#8fa1b8]">
+            <div>
+              <p className="font-medium text-[#c6d4e5]">
+                Locality data updated {formatIstDateTime(loc.updatedAt)}
+              </p>
+              <p className={localityDataIsStale ? "mt-1 text-[#ffbe66]" : "mt-1"}>
+                {localityDataIsStale
+                  ? "Stale data: this record is older than 2 hours."
+                  : "Record age is within the 2-hour freshness window."}
+              </p>
+            </div>
+            <div className="flex items-start gap-2.5">
+              <Info className="mt-0.5 h-4 w-4 shrink-0 text-[#78baff]" aria-hidden="true" />
+              <p>
+                Illustrative prototype outputs, not a validated public safety forecast. Do not use
+                for emergency dispatch decisions without field verification.
+              </p>
+            </div>
           </div>
         </div>
       </section>

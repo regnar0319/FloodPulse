@@ -223,6 +223,20 @@ async function run() {
     assert.equal(verified.body.data.status, "verified");
     logPass("PATCH /api/reports/:id/verify", "200, verified FS-015");
 
+    const reportAudit = await req("/api/audit");
+    assert.equal(reportAudit.status, 200);
+    assertMeta(reportAudit.body, "GET /api/audit");
+    assert.ok(
+      reportAudit.body.data.some(
+        (event) =>
+          event.entityCode === verified.body.data.code &&
+          event.eventType === "status_changed" &&
+          event.previousStatus === "pending" &&
+          event.newStatus === "verified",
+      ),
+    );
+    logPass("GET /api/audit report transition", "contains pending → verified");
+
     const conflict = await req(`/api/reports/${createdReportId}/verify`, {
       method: "PATCH",
       body: JSON.stringify({ status: "rejected" }),
@@ -289,6 +303,26 @@ async function run() {
     assert.equal(created.body.data.dispatchStatus, "simulated");
     assert.equal(created.body.data.alert.code, "FS-A09");
     logPass("POST /api/alerts", `201, code=${created.body.data.alert.code}, simulated`);
+
+    const resolved = await req(
+      `/api/alerts/${encodeURIComponent(created.body.data.alert.id)}/resolve`,
+      { method: "PATCH" },
+    );
+    assert.equal(resolved.status, 200);
+    assert.equal(resolved.body.data.status, "resolved");
+    assert.ok(resolved.body.data.resolvedAt);
+
+    const alertAudit = await req("/api/audit");
+    assert.ok(
+      alertAudit.body.data.some(
+        (event) =>
+          event.entityCode === created.body.data.alert.code &&
+          event.eventType === "status_changed" &&
+          event.previousStatus === "active" &&
+          event.newStatus === "resolved",
+      ),
+    );
+    logPass("PATCH /api/alerts/:id/resolve", "200, resolved and audited");
   }
 
   console.log("\nAll API smoke tests passed.");

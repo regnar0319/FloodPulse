@@ -4,8 +4,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Building2, Crosshair, ShieldAlert } from "lucide-react";
-import type { ApiResponseEnvelope, LocalitySummary, RoutesResponse } from "@/lib/api-types";
+import { API_DATA_SHAPES, ApiRequestError, fetchApiData } from "@/lib/api-client";
+import type { LocalitySummary, RoutesResponse } from "@/lib/api-types";
 import { capitalize, padTwo } from "@/lib/format";
+import { localityHref, resolveLocality } from "@/lib/locality-selection";
 import { EmptyPanel, ErrorPanel, LoadingGrid, PageHeader } from "./ui-primitives";
 
 const MumbaiLeafletMap = dynamic(() => import("./mumbai-leaflet-map"), {
@@ -28,77 +30,106 @@ function corridorBadgeClass(status: "safe" | "caution" | "blocked"): string {
 export function ResponseView() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const requestedLocality = searchParams.get("locality") ?? "dadar";
+  const requestedLocality = searchParams.get("locality");
 
   const [localities, setLocalities] = useState<LocalitySummary[]>([]);
-  const [selectedId, setSelectedId] = useState<string>(requestedLocality);
+  const [localitiesLoading, setLocalitiesLoading] = useState(true);
+  const [localitiesError, setLocalitiesError] = useState<string | null>(null);
   const [data, setData] = useState<RoutesResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const reqIdRef = useRef(0);
+  const requestIdRef = useRef(0);
 
-  useEffect(() => {
-    if (requestedLocality) {
-      setSelectedId(requestedLocality);
+  const loadLocalities = useCallback(async (signal?: AbortSignal) => {
+    setLocalitiesLoading(true);
+    setLocalitiesError(null);
+    try {
+      setLocalities(
+        await fetchApiData<LocalitySummary[]>(
+          "/api/localities",
+          { signal },
+          API_DATA_SHAPES.localities,
+        ),
+      );
+    } catch (err) {
+      if (!signal?.aborted) {
+        setLocalitiesError(err instanceof Error ? err.message : "Failed to load localities.");
+      }
+    } finally {
+      if (!signal?.aborted) {
+        setLocalitiesLoading(false);
+      }
     }
-  }, [requestedLocality]);
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
-    fetch("/api/localities", { signal: controller.signal })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((json: ApiResponseEnvelope<LocalitySummary[]> | null) => {
-        if (json?.data) {
-          setLocalities(json.data);
-        }
-      })
-      .catch(() => {
-        // Non-fatal: selector falls back to current locality.
-      });
+    void loadLocalities(controller.signal);
     return () => controller.abort();
-  }, []);
+  }, [loadLocalities]);
 
-  const loadRoutes = useCallback(async (localityId: string) => {
-    const requestId = ++reqIdRef.current;
+  const listedLocality = resolveLocality(localities, requestedLocality);
+  const routeLocalityId = listedLocality?.id ?? (localitiesError ? requestedLocality : null);
+  const selectedLocality =
+    listedLocality ??
+    (localitiesError &&
+    requestedLocality &&
+    (data?.locality.id === requestedLocality || data?.locality.slug === requestedLocality)
+      ? data.locality
+      : null);
+
+  useEffect(() => {
+    if (requestedLocality && listedLocality && requestedLocality !== listedLocality.id) {
+      router.replace(localityHref("/response", searchParams.toString(), listedLocality.id), {
+        scroll: false,
+      });
+    }
+  }, [listedLocality, requestedLocality, router, searchParams]);
+
+  const loadRoutes = useCallback(async (localityId: string, signal?: AbortSignal) => {
+    const requestId = ++requestIdRef.current;
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`/api/routes/${encodeURIComponent(localityId)}`);
-      if (res.status === 404) {
-        throw new Error(`Locality "${localityId}" was not found.`);
-      }
-      if (!res.ok) {
-        throw new Error("Could not load response corridors.");
-      }
-      const json = (await res.json()) as ApiResponseEnvelope<RoutesResponse>;
-      if (requestId === reqIdRef.current) {
-        setData(json.data);
+      const routes = await fetchApiData<RoutesResponse>(
+        `/api/routes/${encodeURIComponent(localityId)}`,
+        { signal },
+        API_DATA_SHAPES.routes,
+      );
+      if (requestId === requestIdRef.current) {
+        setData(routes);
       }
     } catch (err) {
-      if (requestId === reqIdRef.current) {
-        setError(err instanceof Error ? err.message : "Failed to load response routes.");
+      if (!signal?.aborted && requestId === requestIdRef.current) {
+        setError(
+          err instanceof ApiRequestError && err.status === 404
+            ? `Locality "${localityId}" was not found.`
+            : err instanceof Error
+              ? err.message
+              : "Failed to load response routes.",
+        );
       }
     } finally {
-      if (requestId === reqIdRef.current) {
+      if (!signal?.aborted && requestId === requestIdRef.current) {
         setLoading(false);
       }
     }
   }, []);
 
   useEffect(() => {
-    void loadRoutes(selectedId);
-  }, [selectedId, loadRoutes]);
+    if (!routeLocalityId) return;
+    const controller = new AbortController();
+    setData(null);
+    void loadRoutes(routeLocalityId, controller.signal);
+    return () => controller.abort();
+  }, [routeLocalityId, loadRoutes]);
 
   function handleSelectLocality(nextId: string) {
-    setSelectedId(nextId);
-    router.replace(`/response?locality=${encodeURIComponent(nextId)}`, { scroll: false });
+    router.replace(localityHref("/response", searchParams.toString(), nextId), { scroll: false });
   }
 
-  const selectorOptions = localities.length > 0 ? localities : data ? [data.locality] : [];
-  const selectedOptionValue =
-    selectorOptions.find((loc) => loc.id === selectedId || loc.slug === selectedId)?.id ??
-    selectedId;
-
+  const selectorLocalities = localities.length > 0 ? localities : data ? [data.locality] : [];
+  const selectedOption = resolveLocality(selectorLocalities, requestedLocality);
   const headerRight = (
     <div className="flex flex-wrap items-center gap-2">
       <label className="sr-only" htmlFor="response-locality-select">
@@ -106,11 +137,12 @@ export function ResponseView() {
       </label>
       <select
         id="response-locality-select"
-        value={selectedOptionValue}
+        value={selectedOption?.id ?? ""}
+        disabled={localitiesLoading || selectorLocalities.length === 0}
         onChange={(e) => handleSelectLocality(e.target.value)}
         className="rounded-lg border border-[#2a3e58] bg-[#121d2d] px-3 py-1.5 text-xs font-medium text-[#eaf1f8] outline-none focus:border-[#52dfcc]/60"
       >
-        {selectorOptions.map((loc) => (
+        {selectorLocalities.map((loc) => (
           <option key={loc.id} value={loc.id}>
             {loc.name} ({loc.wardCode})
           </option>
@@ -119,7 +151,45 @@ export function ResponseView() {
     </div>
   );
 
-  if (loading && !data) {
+  if (localitiesError && !requestedLocality) {
+    return (
+      <div className="space-y-6">
+        <PageHeader
+          sectionNumber="07"
+          title="Response & routes"
+          subtitle="Review affected roads, alternate corridors and nearby response resources."
+          rightSlot={headerRight}
+        />
+        <ErrorPanel message={localitiesError} onRetry={() => void loadLocalities()} />
+      </div>
+    );
+  }
+
+  if (!localitiesLoading && !localitiesError && localities.length === 0) {
+    return (
+      <div className="space-y-6">
+        <PageHeader
+          sectionNumber="07"
+          title="Response & routes"
+          subtitle="Review affected roads, alternate corridors and nearby response resources."
+          rightSlot={headerRight}
+        />
+        <EmptyPanel
+          title="No localities available"
+          description="Response routes need at least one locality from the API."
+        />
+      </div>
+    );
+  }
+
+  if (
+    localitiesLoading ||
+    loading ||
+    (!error &&
+      data !== null &&
+      selectedLocality !== null &&
+      data.locality.id !== selectedLocality.id)
+  ) {
     return (
       <div className="space-y-6">
         <PageHeader
@@ -133,7 +203,7 @@ export function ResponseView() {
     );
   }
 
-  if (error || !data) {
+  if (error || !data || !selectedLocality || data.locality.id !== selectedLocality.id) {
     return (
       <div className="space-y-6">
         <PageHeader
@@ -144,7 +214,7 @@ export function ResponseView() {
         />
         <ErrorPanel
           message={error ?? "No response route data available."}
-          onRetry={() => void loadRoutes(selectedId)}
+          onRetry={() => void loadRoutes(routeLocalityId ?? selectedLocality?.id ?? "")}
         />
       </div>
     );

@@ -1,4 +1,5 @@
 import { getDbPool } from "./pool";
+import type { PoolClient } from "pg";
 import { ILLUSTRATIVE_RISK_CURVE } from "./prediction-curve";
 import type {
   AlertDispatchStatus,
@@ -15,12 +16,14 @@ import type {
   LocalitySummary,
   MapLayerName,
   MapLayersResponse,
+  OperationalAuditEventDto,
   OverviewResponse,
   PredictionResponse,
   ReportStatus,
   ResourceDto,
   ResourceStatus,
   ResourceType,
+  ResolveAlertResult,
   ResponseCorridorDto,
   RiskLevel,
   RoutesResponse,
@@ -167,8 +170,44 @@ interface HistoricalRow {
   created_at: Date | string;
 }
 
+interface OperationalAuditRow {
+  id: string;
+  entity_type: "report" | "alert";
+  entity_code: string;
+  locality_name: string | null;
+  event_type: "created" | "status_changed";
+  previous_status: string | null;
+  new_status: string;
+  changed_at: Date | string;
+}
+
+type OperationalAuditEventInput = Pick<
+  OperationalAuditEventDto,
+  "entityType" | "entityCode" | "eventType" | "previousStatus" | "newStatus"
+> & { entityId: string };
+
 function toIso(value: Date | string): string {
   return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
+}
+
+async function insertOperationalAuditEvent(
+  client: PoolClient,
+  event: OperationalAuditEventInput,
+): Promise<void> {
+  await client.query(
+    `insert into operational_audit_log (
+       entity_type, entity_id, entity_code, event_type, previous_status, new_status
+     )
+     values ($1, $2, $3, $4, $5, $6)`,
+    [
+      event.entityType,
+      event.entityId,
+      event.entityCode,
+      event.eventType,
+      event.previousStatus,
+      event.newStatus,
+    ],
+  );
 }
 
 function mapLocality(row: LocalityRow): LocalitySummary {
@@ -370,7 +409,6 @@ export async function searchLocalities(query?: string): Promise<LocalitySummary[
   return res.rows.map(mapLocality);
 }
 
-const DEMO_REFERENCE_TIME_ISO = "2026-07-18T09:40:00+05:30";
 const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
 
 export async function getWeatherData(): Promise<WeatherResponse> {
@@ -385,7 +423,8 @@ export async function getWeatherData(): Promise<WeatherResponse> {
   const all = res.rows.map(mapWeather);
   const observed = all.filter((r) => r.kind === "observed");
   const forecast = all.filter((r) => r.kind === "forecast");
-  const windowEndMs = Date.parse(DEMO_REFERENCE_TIME_ISO);
+  const current = observed.at(-1) ?? null;
+  const windowEndMs = current ? Date.parse(current.observedAt) : Number.NaN;
   const windowStartMs = windowEndMs - TWENTY_FOUR_HOURS_MS;
   const calculated24hRainMm = observed
     .filter((r) => {
@@ -393,7 +432,6 @@ export async function getWeatherData(): Promise<WeatherResponse> {
       return t >= windowStartMs && t <= windowEndMs;
     })
     .reduce((sum, r) => sum + r.rainMmHr, 0);
-  const current = observed.at(-1) ?? null;
 
   return {
     current,
@@ -672,6 +710,14 @@ export async function createReport(input: CreateReportRequest): Promise<CitizenR
         input.reporterLabel ?? "Citizen",
       ],
     );
+    await insertOperationalAuditEvent(client, {
+      entityType: "report",
+      entityId: id,
+      entityCode: code,
+      eventType: "created",
+      previousStatus: null,
+      newStatus: "pending",
+    });
     await client.query("commit");
 
     const row = insertRes.rows[0];
@@ -692,35 +738,53 @@ export async function verifyReport(
   nextStatus: "verified" | "rejected",
 ): Promise<VerifyReportResult> {
   const pool = getDbPool();
+  const client = await pool.connect();
+  try {
+    await client.query("begin");
+    const updated = await client.query<ReportRow>(
+      `update citizen_reports r
+       set status = $2, reviewed_at = now()
+       from localities l
+       where l.id = r.locality_id
+         and (r.id = $1 or upper(r.code) = upper($1))
+         and r.status = 'pending'
+       returning r.id, r.code, r.locality_id, l.name as locality_name,
+                 r.report_type, r.severity, r.description, r.photo_ref,
+                 r.status, r.reporter_label, r.reported_at, r.reviewed_at`,
+      [idOrCode, nextStatus],
+    );
 
-  const updated = await pool.query<ReportRow>(
-    `update citizen_reports r
-     set status = $2, reviewed_at = now()
-     from localities l
-     where l.id = r.locality_id
-       and (r.id = $1 or upper(r.code) = upper($1))
-       and r.status = 'pending'
-     returning r.id, r.code, r.locality_id, l.name as locality_name,
-               r.report_type, r.severity, r.description, r.photo_ref,
-               r.status, r.reporter_label, r.reported_at, r.reviewed_at`,
-    [idOrCode, nextStatus],
-  );
+    const row = updated.rows[0];
+    if (row) {
+      await insertOperationalAuditEvent(client, {
+        entityType: "report",
+        entityId: row.id,
+        entityCode: row.code,
+        eventType: "status_changed",
+        previousStatus: "pending",
+        newStatus: nextStatus,
+      });
+      await client.query("commit");
+      return { outcome: "ok", report: mapReport(row) };
+    }
 
-  const row = updated.rows[0];
-  if (row) {
-    return { outcome: "ok", report: mapReport(row) };
+    const existing = await client.query<{ status: ReportStatus }>(
+      "select status from citizen_reports where id = $1 or upper(code) = upper($1) limit 1",
+      [idOrCode],
+    );
+    const found = existing.rows[0];
+    await client.query("commit");
+    if (!found) {
+      return { outcome: "not_found" };
+    }
+
+    return { outcome: "conflict", currentStatus: found.status };
+  } catch (err) {
+    await client.query("rollback");
+    throw err;
+  } finally {
+    client.release();
   }
-
-  const existing = await pool.query<{ status: ReportStatus }>(
-    "select status from citizen_reports where id = $1 or upper(code) = upper($1) limit 1",
-    [idOrCode],
-  );
-  const found = existing.rows[0];
-  if (!found) {
-    return { outcome: "not_found" };
-  }
-
-  return { outcome: "conflict", currentStatus: found.status };
 }
 
 export async function listAlerts(status?: AlertStatus): Promise<AlertDto[]> {
@@ -783,6 +847,14 @@ export async function createSimulatedAlert(input: CreateAlertRequest): Promise<A
         input.precautions ?? [],
       ],
     );
+    await insertOperationalAuditEvent(client, {
+      entityType: "alert",
+      entityId: id,
+      entityCode: code,
+      eventType: "created",
+      previousStatus: null,
+      newStatus: "active",
+    });
     await client.query("commit");
 
     const row = insertRes.rows[0];
@@ -796,6 +868,82 @@ export async function createSimulatedAlert(input: CreateAlertRequest): Promise<A
   } finally {
     client.release();
   }
+}
+
+export async function resolveSimulatedAlert(idOrCode: string): Promise<ResolveAlertResult> {
+  const pool = getDbPool();
+  const client = await pool.connect();
+  try {
+    await client.query("begin");
+    const updated = await client.query<AlertRow>(
+      `update alerts a
+       set status = 'resolved', resolved_at = now()
+       from localities l
+       where l.id = a.locality_id
+         and (a.id = $1 or upper(a.code) = upper($1))
+         and a.status = 'active'
+       returning a.id, a.code, a.locality_id, l.name as locality_name,
+                 a.severity, a.target_wards, a.title, a.situation, a.precautions,
+                 a.status, a.dispatch_status, a.issued_at, a.resolved_at`,
+      [idOrCode],
+    );
+
+    const row = updated.rows[0];
+    if (row) {
+      await insertOperationalAuditEvent(client, {
+        entityType: "alert",
+        entityId: row.id,
+        entityCode: row.code,
+        eventType: "status_changed",
+        previousStatus: "active",
+        newStatus: "resolved",
+      });
+      await client.query("commit");
+      return { outcome: "ok", alert: mapAlert(row) };
+    }
+
+    const existing = await client.query<{ status: AlertStatus }>(
+      "select status from alerts where id = $1 or upper(code) = upper($1) limit 1",
+      [idOrCode],
+    );
+    const found = existing.rows[0];
+    await client.query("commit");
+    if (!found) {
+      return { outcome: "not_found" };
+    }
+    return { outcome: "conflict", currentStatus: found.status };
+  } catch (err) {
+    await client.query("rollback");
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function listOperationalAuditEvents(): Promise<OperationalAuditEventDto[]> {
+  const pool = getDbPool();
+  const res = await pool.query<OperationalAuditRow>(
+    `select e.id::text, e.entity_type, e.entity_code, e.event_type,
+            e.previous_status, e.new_status, e.changed_at,
+            coalesce(lr.name, la.name) as locality_name
+     from operational_audit_log e
+     left join citizen_reports r on e.entity_type = 'report' and r.id = e.entity_id
+     left join alerts a on e.entity_type = 'alert' and a.id = e.entity_id
+     left join localities lr on lr.id = r.locality_id
+     left join localities la on la.id = a.locality_id
+     order by e.changed_at desc, e.id desc
+     limit 50`,
+  );
+  return res.rows.map((row) => ({
+    id: row.id,
+    entityType: row.entity_type,
+    entityCode: row.entity_code,
+    localityName: row.locality_name,
+    eventType: row.event_type,
+    previousStatus: row.previous_status,
+    newStatus: row.new_status,
+    changedAt: toIso(row.changed_at),
+  }));
 }
 
 export async function getRoutesForLocality(

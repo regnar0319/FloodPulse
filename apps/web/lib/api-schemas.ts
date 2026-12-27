@@ -27,6 +27,13 @@ export const reportIdParamSchema = z
   .max(100, "id is too long")
   .regex(/^[a-zA-Z0-9-]+$/, "Invalid report id format");
 
+export const alertIdParamSchema = z
+  .string()
+  .trim()
+  .min(1, "id is required")
+  .max(100, "id is too long")
+  .regex(/^[a-zA-Z0-9-]+$/, "Invalid alert id format");
+
 export const localitySearchQuerySchema = z.object({
   q: z.string().trim().max(100).optional(),
 });

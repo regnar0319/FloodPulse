@@ -15,6 +15,53 @@ const ALL_ROUTES = [
   "/settings",
 ];
 
+interface TestLocality {
+  id: string;
+  slug: string;
+}
+
+interface TestAlert {
+  code: string;
+  status: "active" | "resolved";
+  severity: "low" | "moderate" | "high" | "critical";
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+async function getLocalities(page: import("@playwright/test").Page): Promise<TestLocality[]> {
+  const response = await page.request.get("/api/localities");
+  expect(response.status()).toBe(200);
+  const body: unknown = await response.json();
+  if (!isRecord(body) || !Array.isArray(body.data)) {
+    throw new Error("The localities endpoint returned an unexpected response.");
+  }
+  return body.data.filter(
+    (item): item is TestLocality =>
+      isRecord(item) && typeof item.id === "string" && typeof item.slug === "string",
+  );
+}
+
+async function getAlerts(page: import("@playwright/test").Page): Promise<TestAlert[]> {
+  const response = await page.request.get("/api/alerts");
+  expect(response.status()).toBe(200);
+  const body: unknown = await response.json();
+  if (!isRecord(body) || !Array.isArray(body.data)) {
+    throw new Error("The alerts endpoint returned an unexpected response.");
+  }
+  return body.data.filter(
+    (item): item is TestAlert =>
+      isRecord(item) &&
+      typeof item.code === "string" &&
+      (item.status === "active" || item.status === "resolved") &&
+      (item.severity === "low" ||
+        item.severity === "moderate" ||
+        item.severity === "high" ||
+        item.severity === "critical"),
+  );
+}
+
 test("all 8 routes load with no console or page errors", async ({ page }) => {
   const consoleErrors: string[] = [];
   const pageErrors: string[] = [];
@@ -36,6 +83,130 @@ test("all 8 routes load with no console or page errors", async ({ page }) => {
 
   expect(consoleErrors, `Unexpected console errors: ${consoleErrors.join(" | ")}`).toEqual([]);
   expect(pageErrors, `Unexpected page errors: ${pageErrors.join(" | ")}`).toEqual([]);
+});
+
+test("Reports selects the URL locality after navigation and refresh", async ({ page }) => {
+  const localities = await getLocalities(page);
+  expect(localities.length).toBeGreaterThan(1);
+  const selected = localities[1]!;
+
+  await page.goto(`/reports?locality=${encodeURIComponent(selected.id)}`);
+  const localitySelect = page.getByLabel("Locality");
+  await expect(localitySelect).toHaveValue(selected.id);
+
+  await page.reload();
+  await expect(localitySelect).toHaveValue(selected.id);
+});
+
+test("Alerts initializes its composer locality from the URL", async ({ page }) => {
+  const localities = await getLocalities(page);
+  expect(localities.length).toBeGreaterThan(1);
+  const selected = localities[1]!;
+
+  await page.goto(`/alerts?locality=${encodeURIComponent(selected.id)}`);
+  await page.getByRole("button", { name: "Simulate creating an alert" }).click();
+  await expect(page.getByLabel("Locality")).toHaveValue(selected.id);
+});
+
+test("invalid locality query values fall back to an API locality", async ({ page }) => {
+  const localities = await getLocalities(page);
+  expect(localities.length).toBeGreaterThan(0);
+  const fallback = localities[0]!;
+  const invalidId = `__invalid__${fallback.id}`;
+
+  await page.goto(`/reports?locality=${encodeURIComponent(invalidId)}`);
+  await expect(page.getByLabel("Locality")).toHaveValue(fallback.id);
+
+  await page.goto(`/alerts?locality=${encodeURIComponent(invalidId)}`);
+  await page.getByRole("button", { name: "Simulate creating an alert" }).click();
+  await expect(page.getByLabel("Locality")).toHaveValue(fallback.id);
+});
+
+test("changing the selected alert preserves the locality query parameter", async ({ page }) => {
+  const localities = await getLocalities(page);
+  expect(localities.length).toBeGreaterThan(0);
+  const selectedLocality = localities[0]!;
+  const alerts = await getAlerts(page);
+  const groups = [
+    {
+      tab: "Active high risk",
+      alerts: alerts.filter(
+        (alert) =>
+          alert.status === "active" && (alert.severity === "high" || alert.severity === "critical"),
+      ),
+    },
+    {
+      tab: "Moderate & low",
+      alerts: alerts.filter(
+        (alert) =>
+          alert.status === "active" && alert.severity !== "high" && alert.severity !== "critical",
+      ),
+    },
+    { tab: "Resolved", alerts: alerts.filter((alert) => alert.status === "resolved") },
+  ];
+  const group = groups.find((candidate) => candidate.alerts.length > 1);
+  test.skip(!group, "At least two alerts in the same queue are needed.");
+  if (!group) return;
+
+  await page.goto(`/alerts?locality=${encodeURIComponent(selectedLocality.id)}&keep=phase2`);
+  await page.getByRole("tab", { name: group.tab }).click();
+  const nextAlert = group.alerts[1]!;
+  await page.getByRole("button").filter({ hasText: nextAlert.code }).click();
+
+  const url = new URL(page.url());
+  expect(url.searchParams.get("locality")).toBe(selectedLocality.id);
+  expect(url.searchParams.get("keep")).toBe("phase2");
+  expect(url.searchParams.get("alert")).toBe(nextAlert.code);
+});
+
+test("locality is preserved across navigation and browser history", async ({ page }) => {
+  const localities = await getLocalities(page);
+  expect(localities.length).toBeGreaterThan(1);
+  const selected = localities[1]!;
+  const url = `/reports?locality=${encodeURIComponent(selected.id)}&keep=phase2`;
+
+  await page.goto(url);
+  await expect(page.getByLabel("Locality")).toHaveValue(selected.id);
+  await page.getByRole("link", { name: "Flood Prediction" }).click();
+  await expect(page).toHaveURL(
+    new RegExp(`/prediction\\?.*locality=${encodeURIComponent(selected.id)}.*keep=phase2`),
+  );
+  await expect(page.getByLabel("Select locality")).toHaveValue(selected.id);
+
+  await page.goBack();
+  await expect(page).toHaveURL(
+    new RegExp(`/reports\\?.*locality=${encodeURIComponent(selected.id)}`),
+  );
+  await expect(page.getByLabel("Locality")).toHaveValue(selected.id);
+});
+
+test("weather and prediction views identify source timestamps and stored factors", async ({
+  page,
+}) => {
+  await page.goto("/weather", { waitUntil: "networkidle" });
+  await expect(page.getByRole("heading", { name: "Weather monitoring" })).toBeVisible();
+  await expect(page.getByText(/^Source: /)).toBeVisible();
+  await expect(page.getByText(/Observed rows through /)).toBeVisible();
+
+  const localities = await getLocalities(page);
+  const selected = localities[0];
+  expect(selected).toBeDefined();
+  if (!selected) return;
+
+  await page.goto(`/prediction?locality=${encodeURIComponent(selected.id)}`, {
+    waitUntil: "networkidle",
+  });
+  await expect(page.getByText(/Estimate generated /)).toBeVisible();
+  await expect(page.getByText(/Locality data updated /)).toBeVisible();
+  await expect(
+    page.getByText("Values stored for this locality; no inferred weighting."),
+  ).toBeVisible();
+
+  await page.goto(`/map?locality=${encodeURIComponent(selected.id)}`, {
+    waitUntil: "networkidle",
+  });
+  await expect(page.getByText(/Locality record updated /)).toBeVisible();
+  await expect(page.getByText("Illustrative", { exact: true }).first()).toBeVisible();
 });
 
 test("submit a report, verify it, and confirm Overview counts update", async ({ page }) => {
@@ -68,10 +239,63 @@ test("submit a report, verify it, and confirm Overview counts update", async ({ 
   await expect(page.getByText(`Report ${reportCode} marked as Verified.`)).toBeVisible();
   await expect(row.getByText("Verified")).toBeVisible();
 
+  const auditResponse = await page.request.get("/api/audit");
+  expect(auditResponse.status()).toBe(200);
+  const auditBody: unknown = await auditResponse.json();
+  if (!isRecord(auditBody) || !Array.isArray(auditBody.data)) {
+    throw new Error("The operations audit endpoint returned an unexpected response.");
+  }
+  expect(
+    auditBody.data.some(
+      (event) =>
+        isRecord(event) &&
+        event.entityCode === reportCode &&
+        event.eventType === "status_changed" &&
+        event.previousStatus === "pending" &&
+        event.newStatus === "verified",
+    ),
+  ).toBe(true);
+
   await page.goto("/", { waitUntil: "networkidle" });
   const reportsCard = page.locator("div.fs-panel", { hasText: "Waterlogging reports" }).first();
   await expect(reportsCard).toContainText(String(initialTotal + 1));
   await expect(reportsCard).toContainText(`${initialPending} awaiting verification`);
+});
+
+test("resolving a simulated alert persists its status and audit event", async ({ page }) => {
+  const activeAlert = (await getAlerts(page)).find((alert) => alert.status === "active");
+  test.skip(!activeAlert, "An active alert is needed to exercise simulated resolution.");
+  if (!activeAlert) return;
+
+  await page.goto(`/alerts?alert=${encodeURIComponent(activeAlert.code)}`, {
+    waitUntil: "networkidle",
+  });
+  const resolveButton = page.getByRole("button", { name: "Resolve simulated alert" });
+  await expect(resolveButton).toBeVisible();
+  await resolveButton.click();
+  await expect(
+    page.getByText(
+      `Alert ${activeAlert.code} resolved in simulation. No public notification was sent.`,
+    ),
+  ).toBeVisible();
+  await expect(page.getByText("resolved", { exact: true }).first()).toBeVisible();
+
+  const auditResponse = await page.request.get("/api/audit");
+  expect(auditResponse.status()).toBe(200);
+  const auditBody: unknown = await auditResponse.json();
+  if (!isRecord(auditBody) || !Array.isArray(auditBody.data)) {
+    throw new Error("The operations audit endpoint returned an unexpected response.");
+  }
+  expect(
+    auditBody.data.some(
+      (event) =>
+        isRecord(event) &&
+        event.entityCode === activeAlert.code &&
+        event.eventType === "status_changed" &&
+        event.previousStatus === "active" &&
+        event.newStatus === "resolved",
+    ),
+  ).toBe(true);
 });
 
 test("create a simulated alert through preview and confirm, verify on /alerts and Overview", async ({

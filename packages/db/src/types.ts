@@ -117,6 +117,17 @@ export interface AlertDto {
   resolvedAt: string | null;
 }
 
+export interface OperationalAuditEventDto {
+  id: string;
+  entityType: "report" | "alert";
+  entityCode: string;
+  localityName: string | null;
+  eventType: "created" | "status_changed";
+  previousStatus: string | null;
+  newStatus: string;
+  changedAt: string;
+}
+
 export interface ResponseCorridorDto {
   id: string;
   code: string;
@@ -250,3 +261,8 @@ export type VerifyReportResult =
   | { outcome: "ok"; report: CitizenReportDto }
   | { outcome: "not_found" }
   | { outcome: "conflict"; currentStatus: ReportStatus };
+
+export type ResolveAlertResult =
+  | { outcome: "ok"; alert: AlertDto }
+  | { outcome: "not_found" }
+  | { outcome: "conflict"; currentStatus: AlertStatus };

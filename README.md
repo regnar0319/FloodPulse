@@ -32,7 +32,7 @@ cp .env.example apps/web/.env.local
 | `NEXT_PUBLIC_SUPABASE_URL`      | Yes (future)     | Supabase project URL placeholder for future auth/storage work.                                                                      |
 | `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Yes (future)     | Supabase anon key placeholder.                                                                                                      |
 | `SUPABASE_SERVICE_ROLE_KEY`     | Yes (future)     | Supabase service role key placeholder (never expose to browser).                                                                    |
-| `NEXT_PUBLIC_MAPS_API_KEY`      | Optional         | Not required — the map uses Leaflet with OpenStreetMap data and CARTO dark basemap tiles. `/settings` reports whether it is set.    |
+| `NEXT_PUBLIC_CARTO_API_KEY`     | Optional         | Optional CARTO tile key for the Leaflet dark basemap. `/settings` reports whether it is configured without displaying its value.       |
 | `ALERT_WEBHOOK_URL`             | Optional         | Unused in simulation mode; alerts are never sent externally.                                                                        |
 
 Never commit `.env` or `.env.local` files.
@@ -71,9 +71,9 @@ pnpm demo
 | `/`           | Operations overview (KPIs, mini map, observed rainfall, alerts, list) |
 | `/map`        | Flood risk map (filters, layer toggles, locality detail panel)        |
 | `/weather`    | Weather monitoring (observed/forecast chart, intensity bands)         |
-| `/prediction` | Flood prediction (illustrative curve, factor bars, history)           |
+| `/prediction` | Flood prediction (illustrative curve, stored factors, history, timestamps) |
 | `/reports`    | Citizen reports (intake form, pending verification queue)             |
-| `/alerts`     | Emergency alerts (queue, preview-first simulated composer)            |
+| `/alerts`     | Emergency alerts (queue, simulated status management, audit trail)    |
 | `/response`   | Response & routes (corridor map, resources, alert precautions)        |
 | `/settings`   | Read-only runtime status (simulation mode, demo time, CARTO key flag) |
 
@@ -87,7 +87,18 @@ pnpm demo
 - `GET, POST /api/reports`
 - `PATCH /api/reports/:id/verify`
 - `GET, POST /api/alerts` (`preview: true` does not persist)
+- `PATCH /api/alerts/:id/resolve` (simulation mode only)
+- `GET /api/audit`
 - `GET /api/routes/:localityId`
+
+Weather and locality readings show their stored timestamps and source. Weather/locality
+records older than two hours are marked stale; this is a UI freshness indicator, not an
+official monitoring threshold. The current seed data is illustrative and has no external
+weather or sensor ingestion provider. Prediction curves remain illustrative; displayed
+factor values come from the locality API record. The audit trail records report and alert
+creation/status transitions transactionally; the migration does not reconstruct history
+for pre-existing seeded records. Actor identity is unavailable until sign-in is implemented,
+and the response/routes view currently has no write operations to audit.
 
 ## Troubleshooting
 

@@ -28,6 +28,7 @@ export const SEEDED_TABLES = [
   "alerts",
   "response_corridors",
   "resources",
+  "operational_audit_log",
 ] as const;
 
 export async function runSeed(existingClient?: Client): Promise<Record<string, number>> {

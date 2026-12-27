@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import { AlertTriangle, ArrowRight, CloudRain, Droplets, Info, Thermometer } from "lucide-react";
 import {
   Bar,
@@ -14,39 +15,48 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import type { ApiResponseEnvelope, WeatherResponse } from "@/lib/api-types";
-import { formatIstTime, getRainfallBand, RAINFALL_BANDS } from "@/lib/format";
+import { API_DATA_SHAPES, fetchApiData } from "@/lib/api-client";
+import type { WeatherReadingDto, WeatherResponse } from "@/lib/api-types";
+import { isTimestampStale } from "@/lib/data-freshness";
+import { formatIstDateTime, formatIstTime, getRainfallBand, RAINFALL_BANDS } from "@/lib/format";
+import { useFreshnessClock } from "@/lib/use-freshness-clock";
 import { EmptyPanel, ErrorPanel, LoadingGrid, PageHeader } from "./ui-primitives";
 
 export function WeatherView({ simulated }: { simulated: boolean }) {
+  const searchParams = useSearchParams();
+  const currentSearch = searchParams.toString();
   const [data, setData] = useState<WeatherResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const now = useFreshnessClock();
 
-  const loadWeather = useCallback(async () => {
+  const loadWeather = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch("/api/weather");
-      if (!res.ok) {
-        throw new Error("Could not load weather readings.");
-      }
-      const json = (await res.json()) as ApiResponseEnvelope<WeatherResponse>;
-      setData(json.data);
+      setData(
+        await fetchApiData<WeatherResponse>("/api/weather", { signal }, API_DATA_SHAPES.weather),
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load weather data.");
+      if (!signal?.aborted) {
+        setError(err instanceof Error ? err.message : "Failed to load weather data.");
+      }
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    void loadWeather();
+    const controller = new AbortController();
+    void loadWeather(controller.signal);
+    return () => controller.abort();
   }, [loadWeather]);
 
   const headerRight = simulated ? (
     <span className="rounded-md border border-[#52dfcc]/35 bg-[#52dfcc]/10 px-3 py-1 text-[10px] font-semibold tracking-[0.12em] text-[#52dfcc] uppercase">
-      Simulated weather
+      Simulation mode
     </span>
   ) : null;
 
@@ -83,6 +93,22 @@ export function WeatherView({ simulated }: { simulated: boolean }) {
 
   const current = data.current;
   const currentBand = current ? getRainfallBand(current.rainMmHr) : null;
+  const latestObserved = data.observed.at(-1) ?? null;
+  const currentIsStale =
+    now !== null && current !== null && isTimestampStale(current.observedAt, now);
+  const timeRange = (rows: WeatherReadingDto[]) => {
+    if (rows.length === 0) {
+      return "No readings";
+    }
+    const first = rows[0];
+    const last = rows[rows.length - 1];
+    if (!first || !last) {
+      return "No readings";
+    }
+    return first === last
+      ? `${formatIstTime(first.observedAt)} IST`
+      : `${formatIstTime(first.observedAt)}–${formatIstTime(last.observedAt)} IST`;
+  };
 
   const chartData = [...data.observed, ...data.forecast].map((row) => ({
     time: formatIstTime(row.observedAt),
@@ -114,7 +140,7 @@ export function WeatherView({ simulated }: { simulated: boolean }) {
         <div className="fs-panel p-5">
           <div className="flex items-start justify-between gap-2">
             <div>
-              <p className="text-xs font-medium text-[#8fa1b8]">Current rainfall</p>
+              <p className="text-xs font-medium text-[#8fa1b8]">Latest observed rainfall</p>
               <p className="mt-2 text-3xl font-semibold tracking-tight text-[#eaf1f8]">
                 {current ? `${current.rainMmHr} mm/hr` : "Unavailable"}
               </p>
@@ -128,6 +154,9 @@ export function WeatherView({ simulated }: { simulated: boolean }) {
               ? `${currentBand.label} · ${formatIstTime(current.observedAt)} IST`
               : "No current reading"}
           </p>
+          {current ? (
+            <p className="mt-1 text-[10px] text-[#8fa1b8]">Source: {current.source}</p>
+          ) : null}
         </div>
 
         <div className="fs-panel p-5">
@@ -135,7 +164,7 @@ export function WeatherView({ simulated }: { simulated: boolean }) {
             <div>
               <p className="text-xs font-medium text-[#8fa1b8]">24-hour accumulation</p>
               <p className="mt-2 text-3xl font-semibold tracking-tight text-[#eaf1f8]">
-                {data.calculated24hRainMm} mm
+                {data.observed.length > 0 ? `${data.calculated24hRainMm} mm` : "Unavailable"}
               </p>
             </div>
             <div className="rounded-lg border border-[#78baff]/25 bg-[#78baff]/10 p-2 text-[#78baff]">
@@ -143,7 +172,9 @@ export function WeatherView({ simulated }: { simulated: boolean }) {
             </div>
           </div>
           <p className="mt-3 text-xs font-medium text-[#78baff]">
-            Calculated from observed rows · Mumbai
+            {latestObserved
+              ? `Observed rows through ${formatIstDateTime(latestObserved.observedAt)} · Mumbai`
+              : "No observed rainfall rows · Mumbai"}
           </p>
         </div>
 
@@ -184,6 +215,16 @@ export function WeatherView({ simulated }: { simulated: boolean }) {
         </div>
       </section>
 
+      {currentIsStale ? (
+        <div
+          role="status"
+          className="rounded-lg border border-[#ffbe66]/40 bg-[#ffbe66]/8 px-4 py-3 text-xs text-[#ffbe66]"
+        >
+          The latest observation is stale (older than 2 hours). Last captured at{" "}
+          {formatIstDateTime(current?.observedAt)}. Source: {current?.source}.
+        </div>
+      ) : null}
+
       {/* Hourly precipitation chart + Next 6 hours */}
       <section className="grid grid-cols-1 gap-4 lg:grid-cols-12">
         <div className="fs-panel flex flex-col p-5 lg:col-span-8">
@@ -191,7 +232,8 @@ export function WeatherView({ simulated }: { simulated: boolean }) {
             <div>
               <h2 className="text-base font-semibold text-[#eaf1f8]">Hourly precipitation</h2>
               <p className="text-xs text-[#8fa1b8]">
-                Observed (04:00–09:00) and six-hour forecast (10:00–15:00) · mm/hr
+                Observed ({timeRange(data.observed)}) and forecast ({timeRange(data.forecast)}) ·
+                mm/hr
               </p>
             </div>
             <div className="flex items-center gap-4 text-[11px] text-[#c6d4e5]">
@@ -259,7 +301,7 @@ export function WeatherView({ simulated }: { simulated: boolean }) {
 
         <div className="fs-panel flex flex-col p-5 lg:col-span-4">
           <h2 className="text-base font-semibold text-[#eaf1f8]">Next six hours</h2>
-          <p className="text-xs text-[#8fa1b8]">Forecast · 10:00–15:00 IST</p>
+          <p className="text-xs text-[#8fa1b8]">Forecast · {timeRange(data.forecast)}</p>
 
           {data.forecast.length === 0 ? (
             <EmptyPanel
@@ -360,7 +402,7 @@ export function WeatherView({ simulated }: { simulated: boolean }) {
             </p>
           </div>
           <Link
-            href="/map"
+            href={currentSearch ? `/map?${currentSearch}` : "/map"}
             className="mt-4 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[#52dfcc] px-4 py-2.5 text-xs font-semibold text-[#0c1420] transition hover:bg-[#6ae8d7]"
           >
             Review the flood risk map

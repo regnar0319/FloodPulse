@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import L from "leaflet";
 import type {
   CitizenReportDto,
@@ -12,6 +12,7 @@ import type {
   WaterLevelSensorDto,
 } from "@/lib/api-types";
 import { riskColorHex, riskLabel } from "@/lib/format";
+import { getMapApiKey } from "@/lib/map-config";
 
 const PERMANENT_LABELS_FULL = new Set([
   "Andheri",
@@ -76,6 +77,7 @@ export default function MumbaiLeafletMap({
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
   const layerGroupRef = useRef<L.LayerGroup | null>(null);
+  const [tileStatus, setTileStatus] = useState<"loading" | "fallback" | "unavailable">("loading");
 
   useEffect(() => {
     if (!containerRef.current || mapRef.current) {
@@ -90,14 +92,31 @@ export default function MumbaiLeafletMap({
       scrollWheelZoom: !compact,
     });
 
-    L.tileLayer(
-      `https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png?key=${process.env.NEXT_PUBLIC_CARTO_API_KEY}`,
+    setTileStatus("loading");
+    const apiKey = getMapApiKey();
+    const keyQuery = apiKey ? `?key=${encodeURIComponent(apiKey)}` : "";
+    const cartoLayer = L.tileLayer(
+      `https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png${keyQuery}`,
       {
         attribution: "&copy; OpenStreetMap contributors &copy; CARTO",
         subdomains: "abcd",
         maxZoom: 19,
       },
-    ).addTo(map);
+    );
+    let fallbackLayer: L.TileLayer | null = null;
+    const handleCartoTileError = () => {
+      if (fallbackLayer) return;
+      map.removeLayer(cartoLayer);
+      fallbackLayer = L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        attribution: "&copy; OpenStreetMap contributors",
+        maxZoom: 19,
+      });
+      fallbackLayer.on("tileerror", () => setTileStatus("unavailable"));
+      fallbackLayer.on("tileload", () => setTileStatus("fallback"));
+      fallbackLayer.addTo(map);
+    };
+    cartoLayer.on("tileerror", handleCartoTileError);
+    cartoLayer.addTo(map);
 
     L.control.zoom({ position: "topright" }).addTo(map);
     if (!compact) {
@@ -108,6 +127,7 @@ export default function MumbaiLeafletMap({
     mapRef.current = map;
 
     return () => {
+      cartoLayer.off("tileerror", handleCartoTileError);
       map.remove();
       mapRef.current = null;
       layerGroupRef.current = null;
@@ -350,9 +370,19 @@ export default function MumbaiLeafletMap({
 
   return (
     <div
-      ref={containerRef}
       className={`relative w-full overflow-hidden rounded-xl border border-[#1e2d42] ${heightClass}`}
-      aria-label="Mumbai flood risk map"
-    />
+    >
+      <div ref={containerRef} className="absolute inset-0" aria-label="Mumbai flood risk map" />
+      {tileStatus === "fallback" || tileStatus === "unavailable" ? (
+        <p
+          role="status"
+          className="absolute top-2 left-2 z-[1000] max-w-[calc(100%-4rem)] rounded-md border border-[#2a3e58] bg-[#0c1420]/90 px-2.5 py-1.5 text-[11px] text-[#c6d4e5]"
+        >
+          {tileStatus === "fallback"
+            ? "CARTO tiles unavailable; using OpenStreetMap tiles."
+            : "Map tiles unavailable; locality overlays remain available."}
+        </p>
+      ) : null}
+    </div>
   );
 }

@@ -1,15 +1,12 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import { Check, Info, X } from "lucide-react";
-import type {
-  ApiErrorEnvelope,
-  ApiResponseEnvelope,
-  CitizenReportDto,
-  LocalitySummary,
-  SeverityLevel,
-} from "@/lib/api-types";
+import { API_DATA_SHAPES, ApiRequestError, fetchApiData } from "@/lib/api-client";
+import type { CitizenReportDto, LocalitySummary, SeverityLevel } from "@/lib/api-types";
 import { capitalize, formatIstTime } from "@/lib/format";
+import { localityHref, resolveLocality } from "@/lib/locality-selection";
 import { EmptyPanel, ErrorPanel, LoadingGrid, PageHeader, RiskBadge } from "./ui-primitives";
 
 const INCIDENT_TYPE_OPTIONS = [
@@ -38,6 +35,10 @@ function reportStatusBadgeClass(status: CitizenReportDto["status"]): string {
 }
 
 export function ReportsView({ simulated }: { simulated: boolean }) {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const currentSearch = searchParams.toString();
+  const requestedLocality = searchParams.get("locality");
   const [reports, setReports] = useState<CitizenReportDto[]>([]);
   const [localities, setLocalities] = useState<LocalitySummary[]>([]);
   const [loading, setLoading] = useState(true);
@@ -45,7 +46,7 @@ export function ReportsView({ simulated }: { simulated: boolean }) {
   const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
 
   const [reportType, setReportType] = useState("waterlogging");
-  const [localityId, setLocalityId] = useState("loc-dadar");
+  const [localityId, setLocalityId] = useState("");
   const [severity, setSeverity] = useState<SeverityLevel>("high");
   const [description, setDescription] = useState("");
   const [photoRef, setPhotoRef] = useState("");
@@ -54,18 +55,16 @@ export function ReportsView({ simulated }: { simulated: boolean }) {
   const loadVersionRef = useRef(0);
   const mutationVersionRef = useRef(0);
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (signal?: AbortSignal) => {
     const reqVersion = ++loadVersionRef.current;
     const mutationAtStart = mutationVersionRef.current;
     setLoading(true);
     setError(null);
     try {
-      const [repRes, locRes] = await Promise.all([fetch("/api/reports"), fetch("/api/localities")]);
-      if (!repRes.ok || !locRes.ok) {
-        throw new Error("Could not load citizen reports.");
-      }
-      const repJson = (await repRes.json()) as ApiResponseEnvelope<CitizenReportDto[]>;
-      const locJson = (await locRes.json()) as ApiResponseEnvelope<LocalitySummary[]>;
+      const [reportData, localityData] = await Promise.all([
+        fetchApiData<CitizenReportDto[]>("/api/reports", { signal }, API_DATA_SHAPES.reports),
+        fetchApiData<LocalitySummary[]>("/api/localities", { signal }, API_DATA_SHAPES.localities),
+      ]);
       if (reqVersion !== loadVersionRef.current) {
         return;
       }
@@ -73,21 +72,29 @@ export function ReportsView({ simulated }: { simulated: boolean }) {
         void loadData();
         return;
       }
-      setReports(repJson.data);
-      setLocalities(locJson.data);
+      setReports(reportData);
+      setLocalities(localityData);
     } catch (err) {
-      if (reqVersion === loadVersionRef.current) {
+      if (!signal?.aborted && reqVersion === loadVersionRef.current) {
         setError(err instanceof Error ? err.message : "Failed to load reports.");
       }
     } finally {
-      if (reqVersion === loadVersionRef.current) {
+      if (!signal?.aborted && reqVersion === loadVersionRef.current) {
         setLoading(false);
       }
     }
   }, []);
 
   useEffect(() => {
-    void loadData();
+    const locality = resolveLocality(localities, requestedLocality);
+    const nextLocalityId = locality?.id ?? "";
+    setLocalityId((current) => (current === nextLocalityId ? current : nextLocalityId));
+  }, [localities, requestedLocality]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadData(controller.signal);
+    return () => controller.abort();
   }, [loadData]);
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
@@ -99,35 +106,40 @@ export function ReportsView({ simulated }: { simulated: boolean }) {
       setFeedback({ kind: "err", text: "Description must be at least 5 characters." });
       return;
     }
+    if (!resolveLocality(localities, localityId)) {
+      setFeedback({ kind: "err", text: "Select an available locality before submitting." });
+      return;
+    }
 
     setSubmitting(true);
     setFeedback(null);
     try {
-      const res = await fetch("/api/reports", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          localityId,
-          reportType,
-          severity,
-          description: trimmed,
-          photoRef: photoRef || null,
-          reporterLabel: "Control room exercise",
-        }),
-      });
-      if (!res.ok) {
-        const errJson = (await res.json()) as ApiErrorEnvelope;
-        setFeedback({ kind: "err", text: errJson.error?.message ?? "Failed to submit report." });
-        return;
-      }
-      const json = (await res.json()) as ApiResponseEnvelope<CitizenReportDto>;
+      const created = await fetchApiData<CitizenReportDto>(
+        "/api/reports",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            localityId,
+            reportType,
+            severity,
+            description: trimmed,
+            photoRef: photoRef || null,
+            reporterLabel: "Control room exercise",
+          }),
+        },
+        API_DATA_SHAPES.report,
+      );
       mutationVersionRef.current += 1;
-      setReports((prev) => [json.data, ...prev]);
+      setReports((prev) => [created, ...prev]);
       setDescription("");
       setPhotoRef("");
-      setFeedback({ kind: "ok", text: `Submitted report ${json.data.code} as Pending.` });
-    } catch {
-      setFeedback({ kind: "err", text: "Network error submitting report." });
+      setFeedback({ kind: "ok", text: `Submitted report ${created.code} as Pending.` });
+    } catch (err) {
+      setFeedback({
+        kind: "err",
+        text: err instanceof Error ? err.message : "Failed to submit report.",
+      });
     } finally {
       setSubmitting(false);
     }
@@ -138,12 +150,23 @@ export function ReportsView({ simulated }: { simulated: boolean }) {
     setVerifyingId(report.id);
     setFeedback(null);
     try {
-      const res = await fetch(`/api/reports/${encodeURIComponent(report.id)}/verify`, {
-        method: "PATCH",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ status: nextStatus }),
+      const updated = await fetchApiData<CitizenReportDto>(
+        `/api/reports/${encodeURIComponent(report.id)}/verify`,
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ status: nextStatus }),
+        },
+        API_DATA_SHAPES.report,
+      );
+      mutationVersionRef.current += 1;
+      setReports((prev) => prev.map((r) => (r.id === report.id ? updated : r)));
+      setFeedback({
+        kind: "ok",
+        text: `Report ${report.code} marked as ${capitalize(nextStatus)}.`,
       });
-      if (res.status === 409) {
+    } catch (err) {
+      if (err instanceof ApiRequestError && err.status === 409) {
         setFeedback({
           kind: "err",
           text: `Report ${report.code} was already updated. Queue refreshed.`,
@@ -151,20 +174,10 @@ export function ReportsView({ simulated }: { simulated: boolean }) {
         await loadData();
         return;
       }
-      if (!res.ok) {
-        const errJson = (await res.json()) as ApiErrorEnvelope;
-        setFeedback({ kind: "err", text: errJson.error?.message ?? "Could not update report." });
-        return;
-      }
-      const json = (await res.json()) as ApiResponseEnvelope<CitizenReportDto>;
-      mutationVersionRef.current += 1;
-      setReports((prev) => prev.map((r) => (r.id === report.id ? json.data : r)));
       setFeedback({
-        kind: "ok",
-        text: `Report ${report.code} marked as ${capitalize(nextStatus)}.`,
+        kind: "err",
+        text: err instanceof Error ? err.message : "Could not update report.",
       });
-    } catch {
-      setFeedback({ kind: "err", text: "Network error updating report." });
     } finally {
       setVerifyingId(null);
     }
@@ -263,9 +276,20 @@ export function ReportsView({ simulated }: { simulated: boolean }) {
                 <select
                   id="rep-loc"
                   value={localityId}
-                  onChange={(e) => setLocalityId(e.target.value)}
+                  disabled={localities.length === 0}
+                  onChange={(e) => {
+                    const nextLocality = resolveLocality(localities, e.target.value);
+                    if (!nextLocality) return;
+                    setLocalityId(nextLocality.id);
+                    router.replace(localityHref("/reports", currentSearch, nextLocality.id), {
+                      scroll: false,
+                    });
+                  }}
                   className="w-full rounded-lg border border-[#2a3e58] bg-[#0e1726] px-3 py-2 text-xs text-[#eaf1f8] outline-none focus:border-[#52dfcc]/60"
                 >
+                  {localities.length === 0 ? (
+                    <option value="">No localities available</option>
+                  ) : null}
                   {localities.map((loc) => (
                     <option key={loc.id} value={loc.id}>
                       {loc.name}, Mumbai
@@ -328,7 +352,7 @@ export function ReportsView({ simulated }: { simulated: boolean }) {
 
               <button
                 type="submit"
-                disabled={submitting}
+                disabled={submitting || localities.length === 0}
                 className="w-full rounded-lg bg-[#52dfcc] px-4 py-2.5 text-xs font-semibold text-[#0c1420] transition hover:bg-[#6ae8d7] disabled:cursor-not-allowed disabled:opacity-60"
               >
                 {submitting ? "Submitting…" : "Submit sample report"}
