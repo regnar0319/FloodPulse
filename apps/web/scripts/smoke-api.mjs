@@ -1,6 +1,34 @@
 import assert from "node:assert/strict";
 
 const BASE = (process.env.API_BASE_URL ?? "http://localhost:3000").replace(/\/$/, "");
+const RUN_ID = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+function assertSafeMutationEnv() {
+  const dbUrl = process.env.DATABASE_URL?.trim();
+  if (!dbUrl) {
+    throw new Error("Refusing to run mutations: DATABASE_URL is not set in the shell.");
+  }
+
+  let host;
+  try {
+    host = new URL(dbUrl).hostname.toLowerCase();
+  } catch {
+    throw new Error("Refusing to run mutations: DATABASE_URL is not a valid URL.");
+  }
+
+  if (host !== "neon.tech" && !host.endsWith(".neon.tech")) {
+    throw new Error(
+      `Refusing to run mutations: DATABASE_URL host (${host}) does not end in neon.tech.`,
+    );
+  }
+
+  const simMode = process.env.SIMULATION_MODE?.trim().toLowerCase();
+  if (simMode !== "true") {
+    throw new Error('Refusing to run mutations: SIMULATION_MODE must be explicitly set to "true".');
+  }
+
+  console.log(`Guard OK: target_host=${host} SIMULATION_MODE=true run_id=${RUN_ID}`);
+}
 
 async function req(path, init = {}) {
   const res = await fetch(`${BASE}${path}`, {
@@ -47,7 +75,12 @@ function logPass(name, detail = "") {
 }
 
 async function run() {
-  // 1. GET /api/overview
+  assertSafeMutationEnv();
+
+  // 1. GET /api/overview (capture baseline counts for repeatable runs)
+  let baselineTotalReports = 0;
+  let baselinePendingReports = 0;
+  let baselineActiveAlerts = 0;
   {
     const res = await req("/api/overview");
     assert.equal(res.status, 200);
@@ -55,12 +88,15 @@ async function run() {
     const d = res.body.data;
     assert.equal(d.totalZones, 32);
     assert.equal(d.highRiskCount, 8);
-    assert.equal(d.totalReports, 14);
-    assert.equal(d.pendingReports, 5);
     assert.equal(d.calculated24hRainMm, 250);
     assert.equal(d.watchlist.length, 3);
-    assert.equal(d.activeAlerts.length, 5);
-    logPass("GET /api/overview", "200, 32 zones, 8 high, 250mm, 5 active alerts");
+    baselineTotalReports = d.totalReports;
+    baselinePendingReports = d.pendingReports;
+    baselineActiveAlerts = d.activeAlerts.length;
+    logPass(
+      "GET /api/overview",
+      `200, 32 zones, 8 high, 250mm, baseline reports=${baselineTotalReports} activeAlerts=${baselineActiveAlerts}`,
+    );
   }
 
   // 2. GET /api/weather
@@ -155,15 +191,23 @@ async function run() {
 
   // 7. GET /api/reports, POST /api/reports, PATCH /api/reports/:id/verify
   let createdReportId = "";
+  let createdReportCode = "";
   {
     const list = await req("/api/reports");
     assert.equal(list.status, 200);
-    assert.equal(list.body.data.length, 14);
-    logPass("GET /api/reports", "200, 14 reports");
+    assert.equal(list.body.data.length, baselineTotalReports);
+    logPass("GET /api/reports", `200, ${list.body.data.length} reports`);
 
     const badStatus = await req("/api/reports?status=unknown");
     assertError(badStatus, 400, "GET /api/reports?status=unknown");
     logPass("GET /api/reports invalid status", "400");
+
+    const badJson = await req("/api/reports", {
+      method: "POST",
+      body: "{bad json",
+    });
+    assertError(badJson, 400, "POST /api/reports invalid JSON");
+    logPass("POST /api/reports invalid JSON", "400");
 
     const badBody = await req("/api/reports", {
       method: "POST",
@@ -178,34 +222,44 @@ async function run() {
         localityId: "no-such-locality",
         reportType: "waterlogging",
         severity: "moderate",
-        description: "Smoke test report against missing locality",
+        description: `Smoke test missing locality ${RUN_ID}`,
       }),
     });
     assertError(missingLoc, 404, "POST /api/reports missing locality");
     logPass("POST /api/reports missing locality", "404");
 
+    const uniqueDesc = `Smoke test waterlogging report ${RUN_ID}`;
     const created = await req("/api/reports", {
       method: "POST",
       body: JSON.stringify({
         localityId: "dadar",
         reportType: "waterlogging",
         severity: "high",
-        description: "Smoke test waterlogging report near Dadar station",
-        reporterLabel: "Smoke Test",
+        description: uniqueDesc,
+        reporterLabel: `Smoke Test ${RUN_ID}`,
       }),
     });
     assert.equal(created.status, 201);
     assertMeta(created.body, "POST /api/reports");
-    assert.equal(created.body.data.code, "FS-015");
+    assert.match(created.body.data.code, /^FS-\d{3,}$/);
     assert.equal(created.body.data.status, "pending");
+    assert.equal(created.body.data.description, uniqueDesc);
     createdReportId = created.body.data.id;
-    logPass("POST /api/reports", `201, code=${created.body.data.code}`);
+    createdReportCode = created.body.data.code;
+    logPass("POST /api/reports", `201, code=${createdReportCode}`);
 
-    const verifyMissing = await req("/api/reports/rep-fs-999/verify", {
+    const verifyMalformed = await req("/api/reports/bad!id/verify", {
       method: "PATCH",
       body: JSON.stringify({ status: "verified" }),
     });
-    assertError(verifyMissing, 404, "PATCH /api/reports/rep-fs-999/verify");
+    assertError(verifyMalformed, 400, "PATCH /api/reports/bad!id/verify");
+    logPass("PATCH /api/reports/:id/verify malformed ID", "400");
+
+    const verifyMissing = await req("/api/reports/rep-fs-999999/verify", {
+      method: "PATCH",
+      body: JSON.stringify({ status: "verified" }),
+    });
+    assertError(verifyMissing, 404, "PATCH /api/reports/rep-fs-999999/verify");
     logPass("PATCH /api/reports/:id/verify missing", "404");
 
     const verifyBad = await req(`/api/reports/${createdReportId}/verify`, {
@@ -221,7 +275,7 @@ async function run() {
     });
     assert.equal(verified.status, 200);
     assert.equal(verified.body.data.status, "verified");
-    logPass("PATCH /api/reports/:id/verify", "200, verified FS-015");
+    logPass("PATCH /api/reports/:id/verify", `200, verified ${createdReportCode}`);
 
     const conflict = await req(`/api/reports/${createdReportId}/verify`, {
       method: "PATCH",
@@ -236,14 +290,23 @@ async function run() {
     });
     assertError(seededConflict, 409, "PATCH /api/reports/FS-013/verify conflict");
     logPass("PATCH /api/reports/FS-013/verify conflict", "409 on already-verified");
+
+    const afterOverview = await req("/api/overview");
+    assert.equal(afterOverview.status, 200);
+    assert.equal(afterOverview.body.data.totalReports, baselineTotalReports + 1);
+    assert.equal(afterOverview.body.data.pendingReports, baselinePendingReports);
+    logPass(
+      "GET /api/overview after report verify",
+      `total=${baselineTotalReports + 1}, pending=${baselinePendingReports}`,
+    );
   }
 
   // 8. GET /api/alerts, POST /api/alerts (preview + real)
   {
     const list = await req("/api/alerts");
     assert.equal(list.status, 200);
-    assert.equal(list.body.data.length, 9);
-    logPass("GET /api/alerts", "200, 9 alerts");
+    const baselineAlertsCount = list.body.data.length;
+    logPass("GET /api/alerts", `200, ${baselineAlertsCount} alerts`);
 
     const bad = await req("/api/alerts", {
       method: "POST",
@@ -258,8 +321,8 @@ async function run() {
         localityId: "dadar",
         severity: "high",
         targetWards: ["G/N"],
-        title: "Smoke test preview alert",
-        situation: "Preview only, must not persist to database.",
+        title: `Smoke preview alert ${RUN_ID}`,
+        situation: `Preview only ${RUN_ID}; must not persist to database.`,
         precautions: ["Stay alert"],
         preview: true,
       }),
@@ -270,16 +333,17 @@ async function run() {
     logPass("POST /api/alerts preview=true", "200, persisted=false");
 
     const afterPreview = await req("/api/alerts");
-    assert.equal(afterPreview.body.data.length, 9);
+    assert.equal(afterPreview.body.data.length, baselineAlertsCount);
 
+    const alertTitle = `Smoke simulated alert ${RUN_ID}`;
     const created = await req("/api/alerts", {
       method: "POST",
       body: JSON.stringify({
         localityId: "sion",
         severity: "high",
         targetWards: ["F/N"],
-        title: "Smoke test simulated alert",
-        situation: "Simulated broadcast smoke test alert.",
+        title: alertTitle,
+        situation: `Simulated broadcast smoke test alert ${RUN_ID}.`,
         precautions: ["Avoid Sion underpass"],
         preview: false,
       }),
@@ -287,15 +351,21 @@ async function run() {
     assert.equal(created.status, 201);
     assert.equal(created.body.data.persisted, true);
     assert.equal(created.body.data.dispatchStatus, "simulated");
-    assert.equal(created.body.data.alert.code, "FS-A09");
+    assert.match(created.body.data.alert.code, /^FS-A\d{2,}$/);
+    assert.equal(created.body.data.alert.title, alertTitle);
     logPass("POST /api/alerts", `201, code=${created.body.data.alert.code}, simulated`);
+
+    const afterAlerts = await req("/api/alerts");
+    assert.equal(afterAlerts.body.data.length, baselineAlertsCount + 1);
+    assert.ok(afterAlerts.body.data.some((a) => a.code === created.body.data.alert.code));
+    logPass("GET /api/alerts after create", `count=${baselineAlertsCount + 1}`);
   }
 
   console.log("\nAll API smoke tests passed.");
-  console.log("Reminder: run `pnpm db:reset` to restore the database to seeded state.");
+  console.log("Reminder: run `pnpm db:reset` to restore the test database to seeded state.");
 }
 
 run().catch((err) => {
-  console.error("Smoke test failed:", err);
+  console.error("Smoke test failed:", err instanceof Error ? err.message : err);
   process.exit(1);
 });
