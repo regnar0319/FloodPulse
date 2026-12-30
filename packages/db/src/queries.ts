@@ -370,6 +370,7 @@ export async function searchLocalities(query?: string): Promise<LocalitySummary[
   return res.rows.map(mapLocality);
 }
 
+// TODO(m3): Add live weather/sensor ingestion adapters when SIMULATION_MODE is false.
 const DEMO_REFERENCE_TIME_ISO = "2026-07-18T09:40:00+05:30";
 const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
 

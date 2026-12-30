@@ -1,8 +1,10 @@
 import { expect, test } from "@playwright/test";
 
-// Tests capture live baseline counts and derive newly generated report/alert codes
-// from the UI confirmation banner so repeated runs pass against the same database
-// without requiring a manual reset before each run.
+// Tests require a Neon DATABASE_URL and SIMULATION_MODE="true" in the shell,
+// create uniquely named records per run, capture live baseline counts, and
+// confirm persistence across full page reloads so repeated runs pass without
+// resetting the database in between.
+// TODO(m4): Expand E2E coverage for report rejection, 409 conflicts, error/empty states, and 1024px layout.
 
 const ALL_ROUTES = [
   "/",
@@ -14,6 +16,33 @@ const ALL_ROUTES = [
   "/response",
   "/settings",
 ];
+
+function assertSafeMutationEnv(): void {
+  const dbUrl = process.env.DATABASE_URL?.trim();
+  if (!dbUrl) {
+    throw new Error("Refusing to run mutating E2E tests: DATABASE_URL is not set in the shell.");
+  }
+
+  let host: string;
+  try {
+    host = new URL(dbUrl).hostname.toLowerCase();
+  } catch {
+    throw new Error("Refusing to run mutating E2E tests: DATABASE_URL is not a valid URL.");
+  }
+
+  if (host !== "neon.tech" && !host.endsWith(".neon.tech")) {
+    throw new Error(
+      `Refusing to run mutating E2E tests: DATABASE_URL host (${host}) does not end in neon.tech.`,
+    );
+  }
+
+  const simMode = process.env.SIMULATION_MODE?.trim().toLowerCase();
+  if (simMode !== "true") {
+    throw new Error(
+      'Refusing to run mutating E2E tests: SIMULATION_MODE must be explicitly set to "true".',
+    );
+  }
+}
 
 test("all 8 routes load with no console or page errors", async ({ page }) => {
   const consoleErrors: string[] = [];
@@ -38,19 +67,24 @@ test("all 8 routes load with no console or page errors", async ({ page }) => {
   expect(pageErrors, `Unexpected page errors: ${pageErrors.join(" | ")}`).toEqual([]);
 });
 
-test("submit a report, verify it, and confirm Overview counts update", async ({ page }) => {
-  await page.goto("/", { waitUntil: "networkidle" });
-  const initialReportsRes = await page.request.get("/api/overview");
-  expect(initialReportsRes.status()).toBe(200);
-  const initialOverview = (await initialReportsRes.json()) as {
+test("submit a report, verify it, confirm reload persistence and Overview counts", async ({
+  page,
+}) => {
+  assertSafeMutationEnv();
+  const runId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const uniqueDescription = `E2E report ${runId} waterlogging near Dadar plaza`;
+
+  const initialOverviewRes = await page.request.get("/api/overview");
+  expect(initialOverviewRes.status()).toBe(200);
+  const initialOverview = (await initialOverviewRes.json()) as {
     data: { totalReports: number; pendingReports: number };
   };
   const initialTotal = initialOverview.data.totalReports;
   const initialPending = initialOverview.data.pendingReports;
 
-  await page.goto("/reports", { waitUntil: "networkidle" });
-
-  await page.getByLabel("Description").fill("E2E test waterlogging report near Dadar plaza");
+  await page.goto("/reports");
+  await expect(page.getByLabel("Description")).toBeVisible();
+  await page.getByLabel("Description").fill(uniqueDescription);
   await page.getByRole("button", { name: "Submit sample report" }).click();
 
   const submitBanner = page.getByText(/Submitted report FS-\d+ as Pending\./);
@@ -62,28 +96,41 @@ test("submit a report, verify it, and confirm Overview counts update", async ({ 
 
   const row = page.locator("tr", { hasText: reportCode });
   await expect(row).toBeVisible();
+  await expect(row).toContainText(uniqueDescription);
   await expect(row.getByText("Pending")).toBeVisible();
 
   await row.getByRole("button", { name: "Verify" }).click();
   await expect(page.getByText(`Report ${reportCode} marked as Verified.`)).toBeVisible();
   await expect(row.getByText("Verified")).toBeVisible();
 
-  await page.goto("/", { waitUntil: "networkidle" });
+  // Confirm persistence after full reload by waiting for the specific report row
+  await page.reload();
+  const reloadedRow = page.locator("tr", { hasText: reportCode });
+  await expect(reloadedRow).toBeVisible();
+  await expect(reloadedRow).toContainText(uniqueDescription);
+  await expect(reloadedRow.getByText("Verified")).toBeVisible();
+
+  await page.goto("/");
   const reportsCard = page.locator("div.fs-panel", { hasText: "Waterlogging reports" }).first();
   await expect(reportsCard).toContainText(String(initialTotal + 1));
   await expect(reportsCard).toContainText(`${initialPending} awaiting verification`);
 });
 
-test("create a simulated alert through preview and confirm, verify on /alerts and Overview", async ({
+test("create a simulated alert through preview and confirm, confirm reload persistence and Overview", async ({
   page,
 }) => {
-  await page.goto("/alerts", { waitUntil: "networkidle" });
+  assertSafeMutationEnv();
+  const runId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const uniqueTitle = `E2E Simulated Alert ${runId}`;
+  const uniqueSituation = `E2E situation ${runId} describing expected street waterlogging.`;
 
-  await page.getByRole("button", { name: "Simulate creating an alert" }).click();
-  await page.getByLabel("Alert title").fill("E2E Simulated Flood Alert");
-  await page
-    .getByLabel("Predicted situation")
-    .fill("E2E test situation describing expected street waterlogging.");
+  await page.goto("/alerts");
+  const openBtn = page.getByRole("button", { name: "Simulate creating an alert" });
+  await expect(openBtn).toBeVisible();
+  await openBtn.click();
+
+  await page.getByLabel("Alert title").fill(uniqueTitle);
+  await page.getByLabel("Predicted situation").fill(uniqueSituation);
   await page.getByRole("button", { name: "Preview alert" }).click();
 
   await expect(page.getByRole("heading", { name: "Confirm simulated alert" })).toBeVisible();
@@ -98,15 +145,20 @@ test("create a simulated alert through preview and confirm, verify on /alerts an
   const alertCodeMatch = alertText.match(/FS-A\d+/);
   expect(alertCodeMatch, `Expected alert code in banner: ${alertText}`).not.toBeNull();
   const alertCode = alertCodeMatch![0];
-  await expect(page.getByText("E2E Simulated Flood Alert").first()).toBeVisible();
+  await expect(page.getByText(uniqueTitle).first()).toBeVisible();
 
-  await page.goto("/", { waitUntil: "networkidle" });
+  // Confirm persistence after full reload by waiting for the specific alert
+  await page.reload();
+  await expect(page.getByText(uniqueTitle).first()).toBeVisible();
+  await expect(page.getByText(alertCode).first()).toBeVisible();
+
+  await page.goto("/");
   const alertsSection = page.locator("div.fs-panel", { hasText: "Active alerts" }).first();
   await expect(alertsSection).toContainText(alertCode);
 });
 
 test("global search opens /map, risk filters and layer toggles work", async ({ page }) => {
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
 
   await page.keyboard.press("/");
   const searchInput = page.getByRole("combobox", { name: "Search locality" });
