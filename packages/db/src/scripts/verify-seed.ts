@@ -16,7 +16,7 @@ async function main(): Promise<void> {
   await client.connect();
 
   try {
-    await client.query("begin read only");
+    await client.query("begin isolation level repeatable read read only");
     try {
       const counts: Record<string, number> = {};
       const hashes: Record<string, string> = {};

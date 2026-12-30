@@ -13,7 +13,7 @@ function canonicalize(value: unknown): unknown {
     return value.map(canonicalize);
   }
   if (value !== null && typeof value === "object") {
-    const out: Record<string, unknown> = {};
+    const out = Object.create(null) as Record<string, unknown>;
     for (const key of Object.keys(value as Record<string, unknown>).sort()) {
       out[key] = canonicalize((value as Record<string, unknown>)[key]);
     }
@@ -62,7 +62,7 @@ async function main(): Promise<void> {
   await client.connect();
 
   try {
-    await client.query("begin read only");
+    await client.query("begin isolation level repeatable read read only");
     try {
       const tablesRes = await client.query<{ tablename: string }>(
         "select tablename from pg_tables where schemaname = 'public' order by tablename asc",

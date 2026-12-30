@@ -19,10 +19,12 @@ export default defineConfig({
   ...(externalBaseUrl
     ? {}
     : {
+        // Always launch a fresh server inheriting the checked shell environment
+        // (DATABASE_URL and SIMULATION_MODE) rather than reusing an unknown server.
         webServer: {
           command: "pnpm --filter @floodshield/web start",
           url: "http://127.0.0.1:3000/settings",
-          reuseExistingServer: !process.env.CI,
+          reuseExistingServer: false,
           timeout: 60_000,
         },
       }),
