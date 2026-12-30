@@ -4,6 +4,7 @@ import { expect, test } from "@playwright/test";
 // create uniquely named records per run, capture live baseline counts, and
 // confirm persistence across full page reloads so repeated runs pass without
 // resetting the database in between.
+// TODO(m4): Expand E2E coverage for report rejection, 409 conflicts, error/empty states, and 1024px layout.
 
 const ALL_ROUTES = [
   "/",

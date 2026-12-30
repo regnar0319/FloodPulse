@@ -1,3 +1,4 @@
+// TODO(m3): Replace static illustrative curve with scenario engine and live ingestion adapters.
 // Single server-side definition of the illustrative rainfall vs. waterlogging
 // risk curve returned by GET /api/predictions/:localityId.
 
